@@ -711,11 +711,21 @@ def build_rooms_payload_for_power_and_ratings(
             if notice:
                 room_data["coned_notice"] = notice
                 room_data["coned_overdue"] = True
+                room_banners = getattr(energy_monitor, "_coned_banner_titles", {}) or {}
+                room_bodies = getattr(energy_monitor, "_coned_banner_bodies", {}) or {}
                 room_data["coned_banner_title"] = str(
-                    getattr(energy_monitor, "_coned_banner_title", "") or notice
+                    room_banners.get(room_id)
+                    or getattr(energy_monitor, "_coned_banner_title", "")
+                    or notice
                 )
                 room_data["coned_banner_body"] = str(
-                    getattr(energy_monitor, "_coned_banner_body", "") or ""
+                    room_bodies.get(room_id)
+                    or getattr(energy_monitor, "_coned_banner_body", "")
+                    or ""
+                )
+                room_data["coned_phase"] = str(
+                    (getattr(energy_monitor, "_coned_phases", {}) or {}).get(room_id)
+                    or ""
                 )
             mode = str(getattr(energy_monitor, "_coned_modes", {}).get(room_id) or "").strip()
             if mode:
@@ -4823,8 +4833,10 @@ async def websocket_get_coned_status(
     from .coned_enforcement import (
         CONED_BANNER_BODY,
         CONED_BANNER_TITLE,
+        coned_enforcement_phase,
         discover_payee_sensor,
         find_payee,
+        normalize_coned_config,
         parse_payees,
         payee_is_overdue,
         room_id_of,
@@ -4832,7 +4844,9 @@ async def websocket_get_coned_status(
         snapshot_from_states,
     )
 
-    settings = config_manager.energy_config.get("coned_integration") or {}
+    settings = normalize_coned_config(
+        config_manager.energy_config.get("coned_integration") or {}
+    )
     enabled = bool(settings.get("enabled"))
     preferred = str(settings.get("payee_sensor") or "").strip()
     sensor_id = discover_payee_sensor(snapshot_from_states(hass.states), preferred)
@@ -4859,6 +4873,11 @@ async def websocket_get_coned_status(
             and room.get("presence_person_entity")
             and payee_is_overdue(payee)
         )
+        phase = (
+            coned_enforcement_phase(payee, settings.get("enforce_after_days"))
+            if overdue
+            else ""
+        )
         notice = ""
         mode = str(room.get("coned_mode") or "")
         limit = None
@@ -4870,6 +4889,9 @@ async def websocket_get_coned_status(
             raw_limit = getattr(energy_monitor, "_coned_limits", {}).get(rid)
             if raw_limit:
                 limit = int(raw_limit)
+            phase = str(
+                (getattr(energy_monitor, "_coned_phases", {}) or {}).get(rid) or phase
+            )
         rooms_out.append(
             {
                 "id": rid,
@@ -4881,7 +4903,8 @@ async def websocket_get_coned_status(
                 "coned_watt_limit": int(room.get("coned_watt_limit") or 100),
                 "linked_payee": payee,
                 "overdue": overdue or bool(notice),
-                "enforcing": bool(notice),
+                "enforcing": phase == "enforce" or bool(limit),
+                "phase": phase,
                 "active_mode": mode,
                 "active_watt_limit": limit,
                 "notice": notice,
@@ -4915,5 +4938,6 @@ async def websocket_get_coned_status(
             "rooms": rooms_out,
             "banner_title": CONED_BANNER_TITLE,
             "banner_body": CONED_BANNER_BODY,
+            "settings": settings,
         },
     )

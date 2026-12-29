@@ -10,11 +10,17 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "custom_components" / "smart_dashboards"))
 
 from coned_enforcement import (  # noqa: E402
+    PHASE_ENFORCE,
+    PHASE_GRACE,
+    coned_enforcement_phase,
+    coned_template_values,
     discover_payee_sensor,
     find_payee,
+    format_coned_text,
     normalize_coned_config,
     normalize_room_coned,
     parse_payees,
+    payee_days_past_due,
     payee_is_overdue,
     tts_message,
 )
@@ -165,13 +171,77 @@ class ConedEnforcementTests(unittest.TestCase):
         cfg = normalize_coned_config({"enabled": True, "payee_sensor": "not-a-sensor"})
         self.assertTrue(cfg["enabled"])
         self.assertEqual(cfg["payee_sensor"], "")
+        self.assertEqual(cfg["enforce_after_days"], 7)
+        self.assertTrue(cfg["notify_enabled"])
+        custom = normalize_coned_config(
+            {"enforce_after_days": 3, "notify_enabled": False, "grace_banner_title": "Pay now"}
+        )
+        self.assertEqual(custom["enforce_after_days"], 3)
+        self.assertFalse(custom["notify_enabled"])
+        self.assertEqual(custom["grace_banner_title"], "Pay now")
+
+    def test_grace_then_enforce_after_configured_days(self):
+        rows = parse_payees(SAMPLE_ATTRS)
+        nigel = dict(find_payee(rows, user_id="7"))
+        nigel["days_owing"] = 1
+        self.assertEqual(coned_enforcement_phase(nigel, 7), PHASE_GRACE)
+        nigel["days_owing"] = 6
+        self.assertEqual(coned_enforcement_phase(nigel, 7), PHASE_GRACE)
+        nigel["days_owing"] = 7
+        self.assertEqual(coned_enforcement_phase(nigel, 7), PHASE_ENFORCE)
+        nigel["days_owing"] = 105
+        self.assertEqual(coned_enforcement_phase(nigel, 7), PHASE_ENFORCE)
+        self.assertEqual(coned_enforcement_phase(nigel, 0), PHASE_ENFORCE)
+        brandon = find_payee(rows, user_id="1")
+        self.assertEqual(coned_enforcement_phase(brandon, 7), "")
+
+    def test_missing_days_stays_in_grace(self):
+        rows = parse_payees(SAMPLE_ATTRS)
+        nigel = dict(find_payee(rows, user_id="7"))
+        nigel.pop("days_owing", None)
+        self.assertEqual(coned_enforcement_phase(nigel, 7), PHASE_GRACE)
+        self.assertEqual(coned_enforcement_phase(nigel, 7, 0), PHASE_GRACE)
+        self.assertEqual(coned_enforcement_phase(nigel, 7, 7), PHASE_ENFORCE)
+
+    def test_banner_and_notify_templates_fill_days(self):
+        rows = parse_payees(SAMPLE_ATTRS)
+        nigel = dict(find_payee(rows, user_id="7"))
+        nigel["days_owing"] = 3
+        values = coned_template_values(
+            person_name="Nigel",
+            payee=nigel,
+            room_name="Nigel Room",
+            enforce_after_days=7,
+        )
+        body = format_coned_text(
+            "Hi {person_name}, your ConEdison account is {days_past_due_phrase}.",
+            values,
+        )
+        self.assertEqual(body, "Hi Nigel, your ConEdison account is 3 days past due.")
+        self.assertEqual(values["days_until_enforcement"], 4)
 
     def test_tts_message_uses_prefix_and_name(self):
-        msg = tts_message("Message from Home Energy.", "Brandon")
+        msg = tts_message("Message from Home Energy.", "Brandon", 13)
         self.assertEqual(
             msg,
-            "Message from Home Energy., Brandon check the con edison application on the smart home dashboard.",
+            "Message from Home Energy. This is an automated announcement. "
+            "Hi Brandon, your ConEdison account is 13 days past due. "
+            "Please check the ConEdison application on the smart home dashboard.",
         )
+        self.assertIn("automated announcement", msg)
+        self.assertIn("13 days past due", msg)
+
+    def test_tts_message_singular_day_and_missing_days(self):
+        one = tts_message("Message from Home Energy.", "Nigel", 1)
+        self.assertIn("1 day past due", one)
+        missing = tts_message("Message from Home Energy.", "Nigel")
+        self.assertIn("your ConEdison account is past due.", missing)
+
+    def test_payee_days_past_due_reads_sensor_days_owing(self):
+        rows = parse_payees(SAMPLE_ATTRS)
+        nigel = find_payee(rows, user_id="7")
+        self.assertEqual(payee_days_past_due(nigel), 105)
+        self.assertIsNone(payee_days_past_due({"name": "Nigel"}))
 
 
 if __name__ == "__main__":
