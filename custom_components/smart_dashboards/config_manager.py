@@ -804,6 +804,12 @@ class ConfigManager:
                                 pass
                         elif isinstance(es_result[k], str):
                             es_result[k] = str(val).strip()
+            if "coned_integration" in energy:
+                from .coned_enforcement import normalize_coned_config
+
+                result["energy"]["coned_integration"] = normalize_coned_config(
+                    energy.get("coned_integration")
+                )
 
         return result
 
@@ -914,6 +920,18 @@ class ConfigManager:
                     ),
                     "outlets": [],
                 }
+                from .coned_enforcement import normalize_room_coned
+
+                validated_room.update(
+                    normalize_room_coned(
+                        {
+                            **room,
+                            "presence_person_entity": validated_room.get(
+                                "presence_person_entity"
+                            ),
+                        }
+                    )
+                )
                 ch_at = _normalize_room_budget_boost_changed_at(
                     room.get("room_budget_boost_weekdays_changed_at")
                 )
@@ -1036,6 +1054,9 @@ class ConfigManager:
                                 0,
                                 min(2000, int(outlet.get("minisplit_enforcement_min_watts", 0))),
                             )
+                            from .ac_auto_off import apply_outlet_settings as _apply_ac_auto_off
+
+                            _apply_ac_auto_off(item, outlet)
                         elif outlet_type in ("single_outlet", "fridge"):
                             item["plug2_entity"] = None
                             item["plug1_switch"] = outlet.get("plug1_switch")

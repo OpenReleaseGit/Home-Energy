@@ -331,15 +331,39 @@ class EnergyMonitor:
         self._coned_held: dict[str, set[str]] = {}
         self._coned_notices: dict[str, str] = {}
         self._coned_limits: dict[str, int] = {}
-        self._coned_since: dict[str, float] = {}
+        self._coned_force_off_rooms: set[str] = set()
+        self._coned_modes: dict[str, str] = {}
+        self._coned_prior: dict[str, dict] = {}
+        self._coned_last_tts: dict[str, float] = {}
+        self._coned_sensor_id: str = ""
+        self._coned_ready: bool = False
         try:
-            from .coned_enforcement import load_since
+            from .coned_enforcement import load_json
 
-            self._coned_since = load_since(
-                self.config_manager._data_path("coned_balance_since.json")
+            stored = load_json(
+                self.config_manager._data_path("coned_enforcement_state.json")
             )
+            rooms_state = stored.get("rooms") if isinstance(stored.get("rooms"), dict) else stored
+            if isinstance(rooms_state, dict):
+                for room_id, row in rooms_state.items():
+                    if not isinstance(row, dict):
+                        continue
+                    held = row.get("held") or []
+                    if isinstance(held, list) and held:
+                        self._coned_held[str(room_id)] = {
+                            str(eid) for eid in held if str(eid).strip()
+                        }
+                    prior = row.get("prior")
+                    if isinstance(prior, dict):
+                        self._coned_prior[str(room_id)] = prior
+                    try:
+                        last_tts = float(row.get("last_tts") or 0)
+                    except (TypeError, ValueError):
+                        last_tts = 0.0
+                    if last_tts > 0:
+                        self._coned_last_tts[str(room_id)] = last_tts
         except Exception:
-            self._coned_since = {}
+            pass
         # Entities skipped while unavailable (debug log once until usable again)
         self._light_auto_unavail_logged: set[str] = set()
         # Light automation enforcement pause (for testing scenes)
@@ -353,6 +377,10 @@ class EnergyMonitor:
         # Re-entrant count per room (minisplit path calls _power_cycle nested)
         self._enforcement_power_cycle_depth: dict[str, int] = {}
         self._plug_shutoff_switch_entities: set[str] = set()
+        # Mini-split runtime auto-off: switch -> continuous-on start, plus keep-on holds
+        self._ac_auto_off_on_since: dict[str, datetime] = {}
+        self._ac_auto_off_held: set[str] = set()
+        self._load_ac_auto_off_state()
         self._manual_toggle_notify_last: dict[str, datetime] = {}
         self._person_zone_health_alerted: set[str] = set()
         self._person_zone_health_listener_unsub: list = []
@@ -1933,102 +1961,301 @@ class EnergyMonitor:
             _turn_smoke,
         )
 
+    def _coned_state_path(self) -> str:
+        return self.config_manager._data_path("coned_enforcement_state.json")
+
+    def _effective_room_threshold(self, room: dict, room_id: str) -> float:
+        configured = float(room.get("threshold", 0) or 0)
+        limit = self._coned_limits.get(room_id)
+        if not limit:
+            return configured
+        if configured > 0:
+            return float(min(int(configured), int(limit)))
+        return float(limit)
+
+    def _resolve_coned_sensor(self):
+        from .coned_enforcement import discover_payee_sensor, snapshot_from_states
+
+        settings = self.config_manager.energy_config.get("coned_integration") or {}
+        preferred = str(settings.get("payee_sensor") or "").strip()
+        sensor_id = discover_payee_sensor(
+            snapshot_from_states(self.hass.states), preferred
+        )
+        state = self.hass.states.get(sensor_id) if sensor_id else None
+        return sensor_id, state
+
     async def _async_enforce_coned_balances(self, rooms: list) -> None:
-        """Cap rooms while a payee's Con Edison balance stays at or above the set amount."""
+        """Enforce linked payee share limits on rooms while ConEd is ready."""
         import time
 
         from .coned_enforcement import (
+            CONED_BANNER_BODY,
+            CONED_BANNER_TITLE,
             CONED_NOTICE,
+            CONED_TTS_INTERVAL_SECONDS,
+            MODE_FORCE_OFF,
+            MODE_WATT_LIMIT,
             controllable_switches,
+            find_payee,
             parse_payees,
-            persons_home,
-            room_caps,
-            save_since,
-            update_balance_timers,
+            payee_is_overdue,
+            room_has_payee_link,
+            room_id_of,
+            room_person,
+            save_json,
+            sensor_is_ready,
+            tts_message,
         )
 
         settings = self.config_manager.energy_config.get("coned_integration") or {}
-        path = self.config_manager._data_path("coned_balance_since.json")
         notices: dict[str, str] = {}
         limits: dict[str, int] = {}
-        if not settings.get("enabled"):
+        modes: dict[str, str] = {}
+        force_off: set[str] = set()
+        sensor_id, state = self._resolve_coned_sensor()
+        self._coned_sensor_id = sensor_id
+        ready = bool(settings.get("enabled")) and bool(sensor_id) and sensor_is_ready(state)
+        self._coned_ready = ready
+        if not ready:
             await self._coned_release_all()
             self._coned_notices = {}
             self._coned_limits = {}
+            self._coned_force_off_rooms = set()
+            self._coned_modes = {}
+            await self._async_save_coned_state()
             return
 
-        sensor_id = str(settings.get("payee_sensor") or "").strip()
-        state = self.hass.states.get(sensor_id) if sensor_id else None
-        payees = parse_payees(state.attributes if state else {}, state.state if state else None)
-        person_states = {}
-        for room in rooms or []:
-            person = str(room.get("presence_person_entity") or "").strip()
-            if person.startswith("person.") and person not in person_states:
-                st = self.hass.states.get(person)
-                person_states[person] = st.state if st else ""
-        active, since = update_balance_timers(
-            list(settings.get("payees") or []),
-            payees,
-            time.time(),
-            self._coned_since,
+        payees = parse_payees(
+            state.attributes if state else {},
+            state.state if state else None,
         )
-        if since != self._coned_since:
-            self._coned_since = since
-            try:
-                await self.hass.async_add_executor_job(save_since, path, dict(since))
-            except Exception:
-                _LOGGER.debug("Could not store Con Edison balance timers", exc_info=True)
-        caps = room_caps(rooms or [], active, persons_home(rooms or [], person_states))
-        rooms_by_id = {}
+        rooms_by_id: dict[str, dict] = {}
+        active_rooms: dict[str, dict] = {}
         for room in rooms or []:
-            rid = room.get("id", str(room.get("name") or "").lower().replace(" ", "_"))
-            rooms_by_id[rid] = room
-
-        for room_id in list(self._coned_held):
-            if room_id not in caps:
-                await self._coned_restore_room(room_id)
-        for room_id, cap in caps.items():
-            limits[room_id] = int(cap["watt_limit"])
-            if cap.get("notice"):
-                notices[room_id] = CONED_NOTICE
-            room = rooms_by_id.get(room_id)
-            if room is None:
+            if not isinstance(room, dict):
                 continue
+            rid = room_id_of(room)
+            if not rid:
+                continue
+            rooms_by_id[rid] = room
+            if not room_has_payee_link(room):
+                continue
+            payee = find_payee(
+                payees,
+                user_id=str(room.get("coned_payee_id") or ""),
+                name=str(room.get("coned_payee_name") or ""),
+            )
+            if not payee_is_overdue(payee):
+                continue
+            mode = str(room.get("coned_mode") or MODE_WATT_LIMIT).strip().lower()
+            if mode not in (MODE_WATT_LIMIT, MODE_FORCE_OFF):
+                mode = MODE_WATT_LIMIT
+            watts = int(room.get("coned_watt_limit") or 100)
+            active_rooms[rid] = {
+                "room": room,
+                "payee": payee,
+                "mode": mode,
+                "watts": watts,
+            }
+
+        previously_active = set(self._coned_prior) | set(self._coned_held) | set(
+            self._coned_force_off_rooms
+        ) | set(self._coned_limits)
+        for room_id in list(previously_active):
+            if room_id not in active_rooms:
+                await self._coned_restore_room(room_id)
+
+        now = time.time()
+        tts_settings = self.config_manager.energy_config.get("tts_settings") or {}
+        for room_id, plan in active_rooms.items():
+            room = plan["room"]
+            mode = plan["mode"]
+            modes[room_id] = mode
+            notices[room_id] = CONED_NOTICE
+            if room_id not in self._coned_prior:
+                self._coned_prior[room_id] = {
+                    "threshold": room.get("threshold", 0),
+                    "mode": mode,
+                }
+            prior_mode = str((self._coned_prior.get(room_id) or {}).get("mode") or "")
+            if prior_mode == MODE_FORCE_OFF and mode != MODE_FORCE_OFF:
+                await self._coned_restore_held_switches(room_id)
+            self._coned_prior[room_id]["mode"] = mode
             held = set(self._coned_held.get(room_id) or ())
-            watts = self._sum_room_total_watts_only(room)
-            switches = controllable_switches(room)
-            if watts > float(cap["watt_limit"]):
-                for eid in switches:
-                    if not self._coned_switch_on(eid):
-                        continue
+            if mode == MODE_FORCE_OFF:
+                force_off.add(room_id)
+                for eid in controllable_switches(room, force_off=True):
                     if self._smoke_is_holding(eid):
                         held.add(eid)
                         continue
-                    await self._async_appliance_power_set(eid, False)
-                    held.add(eid)
+                    if self._coned_switch_on(eid):
+                        await self._async_appliance_power_set(eid, False)
+                        held.add(eid)
+                    elif eid in held:
+                        held.add(eid)
             else:
-                held = {eid for eid in held if not self._coned_switch_on(eid)}
+                limits[room_id] = int(plan["watts"])
+                watts_now = self._sum_room_total_watts_only(room)
+                switches = controllable_switches(room, force_off=False)
+                if watts_now > float(plan["watts"]):
+                    for eid in switches:
+                        if not self._coned_switch_on(eid):
+                            continue
+                        if self._smoke_is_holding(eid):
+                            held.add(eid)
+                            continue
+                        await self._async_appliance_power_set(eid, False)
+                        held.add(eid)
+                else:
+                    # Keep switches ConEd already turned off until the payee is no longer overdue.
+                    held = {eid for eid in held if eid}
             if held:
                 self._coned_held[room_id] = held
             else:
                 self._coned_held.pop(room_id, None)
+
+            last_tts = float(self._coned_last_tts.get(room_id) or 0)
+            if now - last_tts >= CONED_TTS_INTERVAL_SECONDS:
+                person = room_person(room)
+                person_name = (
+                    self._get_person_friendly_name(person)
+                    if person
+                    else str((plan["payee"] or {}).get("name") or "")
+                )
+                prefix = tts_settings.get("prefix", DEFAULT_TTS_PREFIX)
+                if self._tts_line_enabled(tts_settings, "coned"):
+                    await self._async_speak_appliance_automation_tts(
+                        room, tts_message(prefix, person_name)
+                    )
+                self._coned_last_tts[room_id] = now
+
         self._coned_notices = notices
         self._coned_limits = limits
+        self._coned_modes = modes
+        self._coned_force_off_rooms = force_off
+        # Keep banner copy available for the dashboard payload.
+        self._coned_banner_title = CONED_BANNER_TITLE
+        self._coned_banner_body = CONED_BANNER_BODY
+        try:
+            await self.hass.async_add_executor_job(
+                save_json, self._coned_state_path(), self._coned_state_payload()
+            )
+        except Exception:
+            _LOGGER.debug("Could not store Con Edison enforcement state", exc_info=True)
+
+    def _coned_state_payload(self) -> dict:
+        rooms: dict = {}
+        room_ids = (
+            set(self._coned_held)
+            | set(self._coned_prior)
+            | set(self._coned_last_tts)
+            | set(self._coned_force_off_rooms)
+            | set(self._coned_limits)
+        )
+        for room_id in room_ids:
+            rooms[room_id] = {
+                "held": sorted(self._coned_held.get(room_id) or ()),
+                "prior": dict(self._coned_prior.get(room_id) or {}),
+                "last_tts": float(self._coned_last_tts.get(room_id) or 0),
+                "mode": self._coned_modes.get(room_id) or "",
+            }
+        return {"rooms": rooms, "sensor_id": self._coned_sensor_id}
+
+    async def _async_save_coned_state(self) -> None:
+        from .coned_enforcement import save_json
+
+        try:
+            await self.hass.async_add_executor_job(
+                save_json, self._coned_state_path(), self._coned_state_payload()
+            )
+        except Exception:
+            _LOGGER.debug("Could not store Con Edison enforcement state", exc_info=True)
 
     def _coned_switch_on(self, entity_id: str) -> bool:
         state = self.hass.states.get(entity_id)
         return bool(state and str(state.state or "").lower() == "on")
 
-    async def _coned_restore_room(self, room_id: str) -> None:
+    async def _coned_restore_held_switches(self, room_id: str) -> None:
         held = list(self._coned_held.pop(room_id, ()) or ())
         for eid in held:
-            if self._smoke_is_holding(eid) or self._coned_switch_on(eid):
+            if (
+                self._smoke_is_holding(eid)
+                or self._coned_switch_on(eid)
+                or eid in self._ac_auto_off_held
+            ):
+                continue
+            await self._async_appliance_power_set(eid, True)
+
+    async def _coned_restore_room(self, room_id: str) -> None:
+        held = list(self._coned_held.pop(room_id, ()) or ())
+        self._coned_force_off_rooms.discard(room_id)
+        self._coned_limits.pop(room_id, None)
+        self._coned_notices.pop(room_id, None)
+        self._coned_modes.pop(room_id, None)
+        self._coned_prior.pop(room_id, None)
+        self._coned_last_tts.pop(room_id, None)
+        for eid in held:
+            if (
+                self._smoke_is_holding(eid)
+                or self._coned_switch_on(eid)
+                or eid in self._ac_auto_off_held
+            ):
                 continue
             await self._async_appliance_power_set(eid, True)
 
     async def _coned_release_all(self) -> None:
-        for room_id in list(self._coned_held):
+        room_ids = set(self._coned_held) | set(self._coned_prior) | set(
+            self._coned_force_off_rooms
+        ) | set(self._coned_limits)
+        for room_id in list(room_ids):
             await self._coned_restore_room(room_id)
+        self._coned_force_off_rooms = set()
+        self._coned_limits = {}
+        self._coned_notices = {}
+        self._coned_modes = {}
+
+    async def _coned_on_switch_turned_on(self, event: Event) -> None:
+        """Keep force-off rooms off, matching keep-on in reverse."""
+        entity_id = event.data.get("entity_id")
+        new_state = event.data.get("new_state")
+        old_state = event.data.get("old_state")
+        if not entity_id or not new_state or new_state.state != "on":
+            return
+        if old_state and old_state.state == "on":
+            return
+        if entity_id in self._integration_internal_switch_ids:
+            return
+        if not self._coned_force_off_holds(entity_id):
+            return
+        if self._smoke_is_holding(entity_id):
+            return
+        try:
+            await self._async_appliance_power_set(entity_id, False)
+            for room_id in list(self._coned_force_off_rooms):
+                room = self._get_room_by_id(room_id)
+                if not room:
+                    continue
+                from .coned_enforcement import controllable_switches
+
+                if entity_id in controllable_switches(room, force_off=True):
+                    held = set(self._coned_held.get(room_id) or ())
+                    held.add(entity_id)
+                    self._coned_held[room_id] = held
+                    break
+        except Exception as e:
+            _LOGGER.warning("Con Edison force-off failed for %s: %s", entity_id, e)
+
+    def _coned_force_off_holds(self, switch_id: str) -> bool:
+        eid = str(switch_id or "").strip()
+        if not eid or not self._coned_force_off_rooms:
+            return False
+        from .coned_enforcement import controllable_switches
+
+        for room_id in self._coned_force_off_rooms:
+            room = self._get_room_by_id(room_id)
+            if room and eid in controllable_switches(room, force_off=True):
+                return True
+        return False
 
     async def _async_appliance_power_set(self, entity_id: str, turn_on: bool) -> None:
         """Turn vent/heater load on or off (switch or fan domain)."""
@@ -4137,6 +4364,8 @@ class EnergyMonitor:
                     raw = str(sensor_state.state or "").lower() if sensor_state else ""
                     if raw not in ("", "unknown", "unavailable") and not self._binary_presence_positive(sensor):
                         return True
+        if switch_id in self._ac_auto_off_held:
+            return True
         return False
 
     def _smoke_is_holding(self, switch_id: str) -> bool:
@@ -4145,9 +4374,11 @@ class EnergyMonitor:
         return any(eid in group for group in self._smoke_held.values())
 
     def _coned_is_holding(self, switch_id: str) -> bool:
-        """True while a Con Edison balance limit still wants this switch to stay off."""
+        """True while a Con Edison limit still wants this switch to stay off."""
         eid = str(switch_id or "").strip()
-        return any(eid in group for group in self._coned_held.values())
+        if any(eid in group for group in self._coned_held.values()):
+            return True
+        return self._coned_force_off_holds(eid)
 
     async def _maybe_keep_on_switch(self, room: dict, switch_id: str) -> None:
         room_id = room.get("id", room["name"].lower().replace(" ", "_"))
@@ -4171,6 +4402,171 @@ class EnergyMonitor:
         for room in self.config_manager.energy_config.get("rooms", []):
             for switch_id in self._keep_on_bindings(room):
                 await self._maybe_keep_on_switch(room, switch_id)
+
+    def _ac_auto_off_state_path(self) -> str:
+        return self.config_manager._data_path("ac_auto_off_state.json")
+
+    def _parse_ac_auto_off_when(self, raw: object) -> datetime | None:
+        parsed = dt_util.parse_datetime(str(raw or "").strip())
+        if parsed is None:
+            return None
+        if parsed.tzinfo is None:
+            return parsed.replace(tzinfo=dt_util.DEFAULT_TIME_ZONE)
+        return parsed
+
+    def _apply_ac_auto_off_store(self, stored: object) -> None:
+        self._ac_auto_off_on_since = {}
+        self._ac_auto_off_held = set()
+        if not isinstance(stored, dict):
+            return
+        on_since = stored.get("on_since")
+        if isinstance(on_since, dict):
+            for switch_id, raw in on_since.items():
+                eid = str(switch_id or "").strip()
+                when = self._parse_ac_auto_off_when(raw)
+                if eid.startswith("switch.") and when is not None:
+                    self._ac_auto_off_on_since[eid] = when
+        held = stored.get("held")
+        if isinstance(held, list):
+            self._ac_auto_off_held = {
+                str(eid).strip()
+                for eid in held
+                if str(eid).strip().startswith("switch.")
+            }
+
+    def _load_ac_auto_off_state(self) -> None:
+        from .json_store import load_json
+
+        try:
+            stored = load_json(self._ac_auto_off_state_path(), default={})
+        except Exception:
+            stored = {}
+        self._apply_ac_auto_off_store(stored)
+
+    async def _async_load_ac_auto_off_state(self) -> None:
+        from .json_store import load_json
+
+        path = self._ac_auto_off_state_path()
+        try:
+            stored = await self.hass.async_add_executor_job(
+                lambda: load_json(path, default={})
+            )
+        except Exception:
+            stored = {}
+        self._apply_ac_auto_off_store(stored)
+
+    async def _async_save_ac_auto_off_state(self) -> None:
+        from .ac_auto_off import serialize_runtime
+        from .json_store import atomic_save_json
+
+        path = self._ac_auto_off_state_path()
+        payload = serialize_runtime(self._ac_auto_off_on_since, self._ac_auto_off_held)
+        await self.hass.async_add_executor_job(atomic_save_json, path, payload)
+
+    def _ac_auto_off_switch_ids(self) -> set[str]:
+        found: set[str] = set()
+        for room in self.config_manager.energy_config.get("rooms", []):
+            for outlet in room.get("outlets", []):
+                if outlet.get("type") != "minisplit":
+                    continue
+                sw = outlet.get("plug1_switch")
+                if self._is_switch_entity_id(sw):
+                    found.add(str(sw))
+        return found
+
+    async def _tick_ac_auto_off(self, now: datetime) -> None:
+        """Turn mini-split switches off after they have been on for the configured time."""
+        from .ac_auto_off import duration_reached, settings_from_outlet
+
+        changed = False
+        live_switches = self._ac_auto_off_switch_ids()
+        for stale in list(self._ac_auto_off_on_since):
+            if stale not in live_switches:
+                self._ac_auto_off_on_since.pop(stale, None)
+                changed = True
+        for stale in list(self._ac_auto_off_held):
+            if stale not in live_switches:
+                self._ac_auto_off_held.discard(stale)
+                changed = True
+
+        for room in self.config_manager.energy_config.get("rooms", []):
+            room_id = room.get("id", room["name"].lower().replace(" ", "_"))
+            for outlet in room.get("outlets", []):
+                if outlet.get("type") != "minisplit":
+                    continue
+                sw = outlet.get("plug1_switch")
+                if not self._is_switch_entity_id(sw):
+                    continue
+                switch_id = str(sw)
+                enabled, minutes = settings_from_outlet(outlet)
+                if not enabled or minutes is None:
+                    if switch_id in self._ac_auto_off_on_since:
+                        self._ac_auto_off_on_since.pop(switch_id, None)
+                        changed = True
+                    if switch_id in self._ac_auto_off_held:
+                        self._ac_auto_off_held.discard(switch_id)
+                        changed = True
+                    continue
+                if not self._entity_usable(switch_id):
+                    continue
+                if not self._switch_entity_is_on(switch_id):
+                    if switch_id in self._ac_auto_off_on_since:
+                        self._ac_auto_off_on_since.pop(switch_id, None)
+                        changed = True
+                    continue
+                if switch_id in self._ac_auto_off_held:
+                    self._ac_auto_off_held.discard(switch_id)
+                    changed = True
+                on_since = self._ac_auto_off_on_since.get(switch_id)
+                if on_since is None:
+                    self._ac_auto_off_on_since[switch_id] = now
+                    on_since = now
+                    changed = True
+                if not duration_reached(on_since, now, minutes):
+                    continue
+                if self._smoke_is_holding(switch_id) or self._coned_is_holding(switch_id):
+                    continue
+                # Hold first so keep-on cannot restore the switch on the off event.
+                self._ac_auto_off_held.add(switch_id)
+                await self._async_switch_set(switch_id, False)
+                if self._switch_entity_is_on(switch_id):
+                    self._ac_auto_off_held.discard(switch_id)
+                    _LOGGER.warning(
+                        "AC auto-off failed to turn off %s (room %s)",
+                        switch_id,
+                        room_id,
+                    )
+                    continue
+                self._ac_auto_off_on_since.pop(switch_id, None)
+                changed = True
+                outlet_name = str(outlet.get("name") or "Air Conditioner")
+                _LOGGER.info(
+                    "AC auto-off: turned off %s after %s minutes (room %s)",
+                    switch_id,
+                    minutes,
+                    room_id,
+                )
+                try:
+                    await self._send_notification_to_room_person(
+                        room,
+                        "ac_runtime_auto_off",
+                        {
+                            "room_name": room.get("name", room_id),
+                            "outlet_name": outlet_name,
+                            "minutes": str(minutes),
+                        },
+                        "Air Conditioner Off",
+                        f"{outlet_name} was turned off after running for {minutes} minutes.",
+                        integration_auto=True,
+                    )
+                except Exception as err:
+                    _LOGGER.warning("AC auto-off notification failed for %s: %s", switch_id, err)
+
+        if changed:
+            try:
+                await self._async_save_ac_auto_off_state()
+            except Exception:
+                _LOGGER.debug("AC auto-off state save failed", exc_info=True)
 
     async def _keep_on_on_switch_turned_off(self, event: Event) -> None:
         entity_id = event.data.get("entity_id")
@@ -4241,6 +4637,8 @@ class EnergyMonitor:
         restored_switch_ids: list[str] = []
         for sw in list(pending):
             if self._smoke_is_holding(sw) or self._coned_is_holding(sw):
+                continue
+            if sw in self._ac_auto_off_held:
                 continue
             if self._switch_entity_is_on(sw):
                 pending.discard(sw)
@@ -4405,6 +4803,12 @@ class EnergyMonitor:
             for sw in self._keep_on_configured_switch_ids(room):
                 if sw:
                     switch_ids.add(sw)
+            from .coned_enforcement import controllable_switches, room_has_payee_link
+
+            if room_has_payee_link(room):
+                for sw in controllable_switches(room, force_off=True):
+                    if sw:
+                        switch_ids.add(sw)
 
         if track_ids:
             @callback
@@ -4424,6 +4828,7 @@ class EnergyMonitor:
             def _on_switch_change(event: Event) -> None:
                 self.hass.async_create_task(self._presence_on_switch_turned_on(event))
                 self.hass.async_create_task(self._keep_on_on_switch_turned_off(event))
+                self.hass.async_create_task(self._coned_on_switch_turned_on(event))
 
             unsub = async_track_state_change_event(
                 self.hass,
@@ -4494,6 +4899,7 @@ class EnergyMonitor:
         self._running = True
         self._register_zone_health_startup_listener()
         await self._async_load_budget_boost_slots()
+        await self._async_load_ac_auto_off_state()
         self._task = asyncio.create_task(self._monitor_loop())
 
         # Plug energy accumulated via poll loop every second (actual watts read each cycle).
@@ -4676,6 +5082,14 @@ class EnergyMonitor:
                 await self._task
             except asyncio.CancelledError:
                 pass
+        try:
+            await self._coned_release_all()
+        except Exception:
+            _LOGGER.debug("Con Edison restore on stop failed", exc_info=True)
+        try:
+            await self._async_save_ac_auto_off_state()
+        except Exception:
+            _LOGGER.debug("AC auto-off state save on stop failed", exc_info=True)
         _LOGGER.info("Energy monitor stopped")
 
     async def _monitor_loop(self) -> None:
@@ -4709,7 +5123,7 @@ class EnergyMonitor:
         for room in rooms:
             room_id = room.get("id", room["name"].lower().replace(" ", "_"))
             room_name = room["name"]
-            room_threshold = room.get("threshold", 0)
+            room_threshold = self._effective_room_threshold(room, room_id)
             kwh_budget = float(room.get("kwh_budget", 5) or 5)
             room_uses_kwh_boost = room.get("kwh_budget_use_boost", True) is not False
             media_player = room.get("media_player")
@@ -5093,6 +5507,12 @@ class EnergyMonitor:
         # Check light automations (runs every tick)
         await self._tick_light_automation(now)
 
+        # Mini-split runtime auto-off (before keep-on so a hold can stick)
+        try:
+            await self._tick_ac_auto_off(now)
+        except Exception:
+            _LOGGER.exception("AC auto-off tick failed")
+
         # Keep-on switches (runs every tick)
         await self._tick_keep_on_switches()
 
@@ -5398,7 +5818,7 @@ class EnergyMonitor:
 
             room_live = self._get_room_by_id(room_id) or room
             total = self._sum_room_total_watts_only(room_live)
-            thr = float(room_live.get("threshold") or 0)
+            thr = float(self._effective_room_threshold(room_live, room_id) or 0)
             hold_sw = frozenset(
                 self._minisplit_hold.get(room_id, {}).get("switches", set())
             )
@@ -5447,7 +5867,7 @@ class EnergyMonitor:
 
             room_live = self._get_room_by_id(room_id) or room_live
             total = self._sum_room_total_watts_only(room_live)
-            thr = float(room_live.get("threshold") or 0)
+            thr = float(self._effective_room_threshold(room_live, room_id) or 0)
             if room_id in self._minisplit_hold and thr > 0 and total <= thr:
                 hold = self._minisplit_hold.pop(room_id)
                 for s in hold.get("switches", set()):
@@ -5785,7 +6205,7 @@ class EnergyMonitor:
 
         pe = self.config_manager.energy_config.get("power_enforcement", {})
         enforcement_enabled = self.config_manager.is_room_enforcement_enabled(room_id)
-        room_threshold = room.get("threshold", 0)
+        room_threshold = self._effective_room_threshold(room, room_id)
 
         effective_volume = volume
         message = ""
@@ -5986,7 +6406,7 @@ class EnergyMonitor:
                 )
 
                 try:
-                    rtc = int(room.get("threshold", 0) or 0)
+                    rtc = int(self._effective_room_threshold(room, room_id) or 0)
                 except (TypeError, ValueError):
                     rtc = 0
                 cycle_log_extra = {
@@ -6129,7 +6549,7 @@ class EnergyMonitor:
             return
 
         try:
-            rt_raw = room.get("threshold", 0)
+            rt_raw = self._effective_room_threshold(room, room_id)
             try:
                 rt_int = int(rt_raw) if rt_raw is not None else 0
             except (TypeError, ValueError):
@@ -6179,7 +6599,7 @@ class EnergyMonitor:
         except Exception as e:
             _LOGGER.error("Failed to send room threshold alert: %s", e)
             try:
-                rt_raw = room.get("threshold", 0)
+                rt_raw = self._effective_room_threshold(room, room_id)
                 rt_int = int(rt_raw) if rt_raw is not None else 0
             except (TypeError, ValueError):
                 rt_int = 0

@@ -308,6 +308,7 @@ def async_setup(hass: HomeAssistant) -> None:
     websocket_api.async_register_command(hass, websocket_diffuser_manual_spray)
     websocket_api.async_register_command(hass, websocket_test_tuya_scene)
     websocket_api.async_register_command(hass, websocket_encode_tuya_scene)
+    websocket_api.async_register_command(hass, websocket_get_coned_status)
     _LOGGER.info("Smart Dashboards WebSocket API registered")
 
 
@@ -709,6 +710,16 @@ def build_rooms_payload_for_power_and_ratings(
             notice = str(getattr(energy_monitor, "_coned_notices", {}).get(room_id) or "").strip()
             if notice:
                 room_data["coned_notice"] = notice
+                room_data["coned_overdue"] = True
+                room_data["coned_banner_title"] = str(
+                    getattr(energy_monitor, "_coned_banner_title", "") or notice
+                )
+                room_data["coned_banner_body"] = str(
+                    getattr(energy_monitor, "_coned_banner_body", "") or ""
+                )
+            mode = str(getattr(energy_monitor, "_coned_modes", {}).get(room_id) or "").strip()
+            if mode:
+                room_data["coned_mode"] = mode
             limit = getattr(energy_monitor, "_coned_limits", {}).get(room_id)
             if limit:
                 room_data["coned_watt_limit"] = int(limit)
@@ -4790,3 +4801,119 @@ def websocket_encode_tuya_scene(
     except Exception as e:
         _LOGGER.error("Failed to encode Tuya scene: %s", e)
         connection.send_error(msg["id"], "encode_failed", str(e))
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): "smart_dashboards/get_coned_status",
+    }
+)
+@websocket_api.async_response
+async def websocket_get_coned_status(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    """Payee summary, room ConEd links, and current enforcement state."""
+    config_manager = hass.data[DOMAIN].get("config_manager")
+    if not config_manager:
+        connection.send_error(msg["id"], "not_ready", "Config manager not initialized")
+        return
+
+    from .coned_enforcement import (
+        CONED_BANNER_BODY,
+        CONED_BANNER_TITLE,
+        discover_payee_sensor,
+        find_payee,
+        parse_payees,
+        payee_is_overdue,
+        room_id_of,
+        sensor_is_ready,
+        snapshot_from_states,
+    )
+
+    settings = config_manager.energy_config.get("coned_integration") or {}
+    enabled = bool(settings.get("enabled"))
+    preferred = str(settings.get("payee_sensor") or "").strip()
+    sensor_id = discover_payee_sensor(snapshot_from_states(hass.states), preferred)
+    state = hass.states.get(sensor_id) if sensor_id else None
+    payees = parse_payees(
+        state.attributes if state else {},
+        state.state if state else None,
+    )
+    ready = enabled and bool(sensor_id) and sensor_is_ready(state)
+    energy_monitor = hass.data.get(DOMAIN, {}).get("energy_monitor")
+    rooms_out = []
+    for room in config_manager.energy_config.get("rooms") or []:
+        if not isinstance(room, dict):
+            continue
+        rid = room_id_of(room)
+        payee = find_payee(
+            payees,
+            user_id=str(room.get("coned_payee_id") or ""),
+            name=str(room.get("coned_payee_name") or ""),
+        )
+        overdue = bool(
+            ready
+            and (room.get("coned_payee_id") or room.get("coned_payee_name"))
+            and room.get("presence_person_entity")
+            and payee_is_overdue(payee)
+        )
+        notice = ""
+        mode = str(room.get("coned_mode") or "")
+        limit = None
+        if energy_monitor is not None:
+            notice = str(getattr(energy_monitor, "_coned_notices", {}).get(rid) or "")
+            mode = str(
+                getattr(energy_monitor, "_coned_modes", {}).get(rid) or mode
+            )
+            raw_limit = getattr(energy_monitor, "_coned_limits", {}).get(rid)
+            if raw_limit:
+                limit = int(raw_limit)
+        rooms_out.append(
+            {
+                "id": rid,
+                "name": room.get("name"),
+                "presence_person_entity": room.get("presence_person_entity"),
+                "coned_payee_id": room.get("coned_payee_id") or "",
+                "coned_payee_name": room.get("coned_payee_name") or "",
+                "coned_mode": room.get("coned_mode") or "watt_limit",
+                "coned_watt_limit": int(room.get("coned_watt_limit") or 100),
+                "linked_payee": payee,
+                "overdue": overdue or bool(notice),
+                "enforcing": bool(notice),
+                "active_mode": mode,
+                "active_watt_limit": limit,
+                "notice": notice,
+            }
+        )
+
+    bill = {}
+    if state is not None:
+        attrs = state.attributes or {}
+        for key in (
+            "bill_cycle_date",
+            "bill_total",
+            "total_paid",
+            "bill_balance",
+            "bill_status",
+            "month_range",
+            "payee_names",
+        ):
+            if key in attrs:
+                bill[key] = attrs.get(key)
+
+    connection.send_result(
+        msg["id"],
+        {
+            "enabled": enabled,
+            "ready": ready,
+            "sensor_id": sensor_id,
+            "sensor_state": None if state is None else state.state,
+            "payees": payees,
+            "bill": bill,
+            "rooms": rooms_out,
+            "banner_title": CONED_BANNER_TITLE,
+            "banner_body": CONED_BANNER_BODY,
+        },
+    )
