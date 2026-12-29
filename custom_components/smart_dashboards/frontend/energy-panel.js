@@ -13093,8 +13093,24 @@ class EnergyPanel extends HTMLElement {
     `;
   }
 
+  _conedIntegrationDefaults() {
+    return {
+      enabled: false,
+      payee_sensor: '',
+      enforce_after_days: 7,
+      notify_enabled: true,
+      grace_banner_title: 'Please check the ConEdison application',
+      grace_banner_body: 'Hi {person_name}, your ConEdison account is {days_past_due_phrase}. This room\'s appliance card is locked until the balance is back at or under your share. Room power limits start after {enforce_after_days} days.',
+      enforce_banner_title: 'Check the ConEdison application',
+      enforce_banner_body: 'Hi {person_name}, your ConEdison account is {days_past_due_phrase}. Room power is now limited until you pay. Please check the ConEdison application on the smart home dashboard.',
+      notify_title: '{notification_title} ConEdison reminder',
+      notify_message: 'Hi {person_name}, this is an automated reminder. Your ConEdison account is {days_past_due_phrase}. Please check the ConEdison application on the smart home dashboard.',
+    };
+  }
+
   _renderIntegrationsSettings() {
-    const cfg = this._config?.coned_integration || {};
+    const defaults = this._conedIntegrationDefaults();
+    const cfg = { ...defaults, ...(this._config?.coned_integration || {}) };
     const sensor = this._discoverConedPayeeSensor() || cfg.payee_sensor || '';
     const state = sensor ? this._hass?.states?.[sensor] : null;
     const payees = Array.isArray(this._conedStatus?.payees) && this._conedStatus.payees.length
@@ -13104,13 +13120,16 @@ class EnergyPanel extends HTMLElement {
     const foundText = sensor
       ? `Found ${sensor}${ready ? '' : ' (waiting for a usable payee summary)'}`
       : 'Payee summary sensor not found yet. It is detected automatically from ConEd Connect.';
+    const afterDays = Number.isFinite(Number(cfg.enforce_after_days))
+      ? Math.max(0, Math.min(365, parseInt(cfg.enforce_after_days, 10)))
+      : 7;
     return `
       <div class="card">
         <div class="card-header">
           <h2 class="card-title">Con Edison</h2>
         </div>
         <p style="color: var(--secondary-text-color); font-size: 12px; margin-bottom: 14px;">
-          Uses the ConEd Connect payee summary as the source of truth. After this is enabled and the sensor is found, rooms with a person assigned can be linked to a payee. If that payee owes more than their current share of the bill, the room is limited or turned off until the balance is back at or under the share.
+          Uses the ConEd Connect payee summary as the source of truth. After this is enabled and the sensor is found, rooms with a person assigned can be linked to a payee. On the first late day, that room's appliance card is locked with a message. After the grace days below, the room moves to watt-limit or force-off enforcement. The linked payee gets one mobile notification per day while late.
         </p>
         <label class="smoke-cut-row" style="margin-bottom: 12px;">
           <input type="checkbox" id="coned-enabled" ${cfg.enabled ? 'checked' : ''}>
@@ -13122,23 +13141,73 @@ class EnergyPanel extends HTMLElement {
           <input type="hidden" class="coned-payee-sensor" value="${escapeAttr(sensor)}">
           ${this._conedPayeeSummaryHtml(payees)}
         </div>
+        <div class="form-group">
+          <label class="form-label" for="coned-enforce-after-days">Days before room power enforcement</label>
+          <input type="number" class="form-input" id="coned-enforce-after-days" min="0" max="365" step="1" value="${escapeAttr(afterDays)}">
+          <small style="color: var(--secondary-text-color);">Default 7. Use 0 to start watt-limit or force-off on the first late day. Until then, only the appliance card is locked.</small>
+        </div>
+        <label class="smoke-cut-row" style="margin-bottom: 12px;">
+          <input type="checkbox" id="coned-notify-enabled" ${cfg.notify_enabled !== false ? 'checked' : ''}>
+          <span>Send the payee one mobile notification per day while late</span>
+        </label>
+        <p style="color: var(--secondary-text-color); font-size: 12px; margin: 0 0 12px;">
+          Placeholders: <code>{person_name}</code>, <code>{payee_name}</code>, <code>{room_name}</code>, <code>{days_past_due}</code>, <code>{days_past_due_phrase}</code>, <code>{days_until_enforcement}</code>, <code>{enforce_after_days}</code>, <code>{balance}</code>, <code>{share_of_bill}</code>, <code>{notification_title}</code>
+        </p>
+        <div class="form-group">
+          <label class="form-label" for="coned-grace-banner-title">Grace banner title</label>
+          <input type="text" class="form-input" id="coned-grace-banner-title" value="${escapeAttr(cfg.grace_banner_title || defaults.grace_banner_title)}">
+        </div>
+        <div class="form-group">
+          <label class="form-label" for="coned-grace-banner-body">Grace banner message</label>
+          <textarea class="form-input" id="coned-grace-banner-body" rows="3">${escapeHtml(cfg.grace_banner_body || defaults.grace_banner_body)}</textarea>
+        </div>
+        <div class="form-group">
+          <label class="form-label" for="coned-enforce-banner-title">Enforcement banner title</label>
+          <input type="text" class="form-input" id="coned-enforce-banner-title" value="${escapeAttr(cfg.enforce_banner_title || defaults.enforce_banner_title)}">
+        </div>
+        <div class="form-group">
+          <label class="form-label" for="coned-enforce-banner-body">Enforcement banner message</label>
+          <textarea class="form-input" id="coned-enforce-banner-body" rows="3">${escapeHtml(cfg.enforce_banner_body || defaults.enforce_banner_body)}</textarea>
+        </div>
+        <div class="form-group">
+          <label class="form-label" for="coned-notify-title">Daily notification title</label>
+          <input type="text" class="form-input" id="coned-notify-title" value="${escapeAttr(cfg.notify_title || defaults.notify_title)}">
+        </div>
+        <div class="form-group">
+          <label class="form-label" for="coned-notify-message">Daily notification message</label>
+          <textarea class="form-input" id="coned-notify-message" rows="3">${escapeHtml(cfg.notify_message || defaults.notify_message)}</textarea>
+        </div>
       </div>
     `;
   }
 
   _collectConedIntegration() {
+    const defaults = this._conedIntegrationDefaults();
     const tab = this.shadowRoot?.querySelector('#tab-integrations');
     if (!tab) {
-      return this._config?.coned_integration || {
-        enabled: false,
-        payee_sensor: '',
-      };
+      return { ...defaults, ...(this._config?.coned_integration || {}) };
     }
     const sensor = this._discoverConedPayeeSensor()
       || (tab.querySelector('.coned-payee-sensor')?.value || '').trim();
+    const rawDays = parseInt(tab.querySelector('#coned-enforce-after-days')?.value, 10);
+    const enforceAfterDays = Number.isFinite(rawDays)
+      ? Math.max(0, Math.min(365, rawDays))
+      : 7;
+    const textOrDefault = (selector, fallback) => {
+      const value = (tab.querySelector(selector)?.value || '').trim();
+      return value || fallback;
+    };
     return {
       enabled: tab.querySelector('#coned-enabled')?.checked === true,
       payee_sensor: sensor.startsWith('sensor.') ? sensor : '',
+      enforce_after_days: enforceAfterDays,
+      notify_enabled: tab.querySelector('#coned-notify-enabled')?.checked !== false,
+      grace_banner_title: textOrDefault('#coned-grace-banner-title', defaults.grace_banner_title),
+      grace_banner_body: textOrDefault('#coned-grace-banner-body', defaults.grace_banner_body),
+      enforce_banner_title: textOrDefault('#coned-enforce-banner-title', defaults.enforce_banner_title),
+      enforce_banner_body: textOrDefault('#coned-enforce-banner-body', defaults.enforce_banner_body),
+      notify_title: textOrDefault('#coned-notify-title', defaults.notify_title),
+      notify_message: textOrDefault('#coned-notify-message', defaults.notify_message),
     };
   }
 

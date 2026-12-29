@@ -16,10 +16,33 @@ CONED_TTS_INTERVAL_SECONDS = 2 * 60 * 60
 DEFAULT_WATT_LIMIT = 100
 MIN_WATT_LIMIT = 50
 MAX_WATT_LIMIT = 5000
+DEFAULT_ENFORCE_AFTER_DAYS = 7
+MIN_ENFORCE_AFTER_DAYS = 0
+MAX_ENFORCE_AFTER_DAYS = 365
 OVERDUE_EPSILON = 0.009
 MODE_WATT_LIMIT = "watt_limit"
 MODE_FORCE_OFF = "force_off"
 VALID_MODES = (MODE_WATT_LIMIT, MODE_FORCE_OFF)
+PHASE_GRACE = "grace"
+PHASE_ENFORCE = "enforce"
+DEFAULT_GRACE_BANNER_TITLE = "Please check the ConEdison application"
+DEFAULT_GRACE_BANNER_BODY = (
+    "Hi {person_name}, your ConEdison account is {days_past_due_phrase}. "
+    "This room's appliance card is locked until the balance is back at or under your share. "
+    "Room power limits start after {enforce_after_days} days."
+)
+DEFAULT_ENFORCE_BANNER_TITLE = "Check the ConEdison application"
+DEFAULT_ENFORCE_BANNER_BODY = (
+    "Hi {person_name}, your ConEdison account is {days_past_due_phrase}. "
+    "Room power is now limited until you pay. "
+    "Please check the ConEdison application on the smart home dashboard."
+)
+DEFAULT_NOTIFY_TITLE = "{notification_title} ConEdison reminder"
+DEFAULT_NOTIFY_MESSAGE = (
+    "Hi {person_name}, this is an automated reminder. "
+    "Your ConEdison account is {days_past_due_phrase}. "
+    "Please check the ConEdison application on the smart home dashboard."
+)
 
 _BALANCE_KEYS = (
     "balance",
@@ -347,15 +370,53 @@ def normalize_room_coned(room: dict[str, Any] | None) -> dict[str, Any]:
     }
 
 
+def clamp_enforce_after_days(
+    value: Any, default: int = DEFAULT_ENFORCE_AFTER_DAYS
+) -> int:
+    try:
+        days = int(value)
+    except (TypeError, ValueError):
+        days = default
+    return max(MIN_ENFORCE_AFTER_DAYS, min(MAX_ENFORCE_AFTER_DAYS, days))
+
+
+def _template_text(value: Any, default: str) -> str:
+    text = _text(value)
+    return text if text else default
+
+
 def normalize_coned_config(raw: Any) -> dict[str, Any]:
     """Keep the Integrations settings in a stable shape."""
     src = dict(raw) if isinstance(raw, Mapping) else {}
     sensor = _text(src.get("payee_sensor"))
     if sensor and not sensor.startswith("sensor."):
         sensor = ""
+    notify_enabled = src.get("notify_enabled", True)
+    if isinstance(notify_enabled, str):
+        notify_enabled = notify_enabled.strip().lower() in ("true", "yes", "1", "on")
     return {
         "enabled": bool(src.get("enabled", False)),
         "payee_sensor": sensor,
+        "enforce_after_days": clamp_enforce_after_days(
+            src.get("enforce_after_days", DEFAULT_ENFORCE_AFTER_DAYS)
+        ),
+        "notify_enabled": bool(notify_enabled),
+        "grace_banner_title": _template_text(
+            src.get("grace_banner_title"), DEFAULT_GRACE_BANNER_TITLE
+        ),
+        "grace_banner_body": _template_text(
+            src.get("grace_banner_body"), DEFAULT_GRACE_BANNER_BODY
+        ),
+        "enforce_banner_title": _template_text(
+            src.get("enforce_banner_title"), DEFAULT_ENFORCE_BANNER_TITLE
+        ),
+        "enforce_banner_body": _template_text(
+            src.get("enforce_banner_body"), DEFAULT_ENFORCE_BANNER_BODY
+        ),
+        "notify_title": _template_text(src.get("notify_title"), DEFAULT_NOTIFY_TITLE),
+        "notify_message": _template_text(
+            src.get("notify_message"), DEFAULT_NOTIFY_MESSAGE
+        ),
     }
 
 
@@ -398,12 +459,109 @@ def controllable_switches(room: dict, *, force_off: bool = False) -> list[str]:
     return found
 
 
-def tts_message(prefix: str, person_name: str) -> str:
+def payee_days_past_due(payee: dict[str, Any] | None) -> int | None:
+    """Return how many days the payee has been owing, if known."""
+    if not isinstance(payee, dict):
+        return None
+    days = payee.get("days_owing")
+    if days is None or days == "":
+        return None
+    try:
+        value = int(float(days))
+    except (TypeError, ValueError):
+        return None
+    if value < 0:
+        return None
+    return value
+
+
+def _days_past_due_phrase(days_past_due: int | None) -> str:
+    if days_past_due is None:
+        return "past due"
+    if days_past_due == 0:
+        return "past due as of today"
+    if days_past_due == 1:
+        return "1 day past due"
+    return f"{days_past_due} days past due"
+
+
+def tts_message(
+    prefix: str, person_name: str, days_past_due: int | None = None
+) -> str:
     lead = _text(prefix) or "Message from Home Energy."
     name = _text(person_name) or "there"
+    due = _days_past_due_phrase(days_past_due)
     return (
-        f"{lead}, {name} check the con edison application on the smart home dashboard."
+        f"{lead} This is an automated announcement. "
+        f"Hi {name}, your ConEdison account is {due}. "
+        "Please check the ConEdison application on the smart home dashboard."
     )
+
+
+def coned_enforcement_phase(
+    payee: dict[str, Any] | None,
+    enforce_after_days: Any = DEFAULT_ENFORCE_AFTER_DAYS,
+    days_late: int | None = None,
+) -> str:
+    """Grace locks the appliance card; enforce applies the current power logic."""
+    if not payee_is_overdue(payee):
+        return ""
+    after = clamp_enforce_after_days(enforce_after_days)
+    if after <= 0:
+        return PHASE_ENFORCE
+    days = payee_days_past_due(payee) if days_late is None else days_late
+    if days is None:
+        days = 0
+    if days < after:
+        return PHASE_GRACE
+    return PHASE_ENFORCE
+
+
+class _SafeFormat(dict):
+    def __missing__(self, key: str) -> str:
+        return "{" + key + "}"
+
+
+def format_coned_text(template: str, values: dict[str, Any] | None = None) -> str:
+    text = _text(template)
+    if not text:
+        return ""
+    payload = _SafeFormat()
+    for key, value in (values or {}).items():
+        payload[str(key)] = "" if value is None else value
+    try:
+        return text.format_map(payload)
+    except (ValueError, TypeError):
+        return text
+
+
+def coned_template_values(
+    *,
+    person_name: str = "",
+    payee: dict[str, Any] | None = None,
+    room_name: str = "",
+    enforce_after_days: Any = DEFAULT_ENFORCE_AFTER_DAYS,
+    notification_title: str = "Home Energy",
+    days_late: int | None = None,
+) -> dict[str, Any]:
+    payee = payee if isinstance(payee, dict) else {}
+    days = payee_days_past_due(payee) if days_late is None else days_late
+    after = clamp_enforce_after_days(enforce_after_days)
+    remaining = after if days is None else max(0, after - days)
+    owed = payee_amount_owed(payee)
+    share = payee.get("share_of_bill")
+    return {
+        "person_name": _text(person_name) or _text(payee.get("name")) or "there",
+        "payee_name": _text(payee.get("name")) or _text(person_name) or "there",
+        "room_name": _text(room_name),
+        "days_past_due": "" if days is None else days,
+        "days_past_due_phrase": _days_past_due_phrase(days),
+        "days_until_enforcement": remaining,
+        "enforce_after_days": after,
+        "balance": "" if owed is None else f"{owed:.2f}",
+        "share_of_bill": "" if share is None else share,
+        "notification_title": _text(notification_title) or "Home Energy",
+    }
 
 
 def load_json(path: str) -> dict[str, Any]:

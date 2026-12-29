@@ -327,6 +327,26 @@ DEFAULT_CONFIG = {
         "coned_integration": {
             "enabled": False,
             "payee_sensor": "",
+            "enforce_after_days": 7,
+            "notify_enabled": True,
+            "grace_banner_title": "Please check the ConEdison application",
+            "grace_banner_body": (
+                "Hi {person_name}, your ConEdison account is {days_past_due_phrase}. "
+                "This room's appliance card is locked until the balance is back at or under your share. "
+                "Room power limits start after {enforce_after_days} days."
+            ),
+            "enforce_banner_title": "Check the ConEdison application",
+            "enforce_banner_body": (
+                "Hi {person_name}, your ConEdison account is {days_past_due_phrase}. "
+                "Room power is now limited until you pay. "
+                "Please check the ConEdison application on the smart home dashboard."
+            ),
+            "notify_title": "{notification_title} ConEdison reminder",
+            "notify_message": (
+                "Hi {person_name}, this is an automated reminder. "
+                "Your ConEdison account is {days_past_due_phrase}. "
+                "Please check the ConEdison application on the smart home dashboard."
+            ),
         },
     },
 }

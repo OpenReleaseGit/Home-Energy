@@ -335,6 +335,11 @@ class EnergyMonitor:
         self._coned_modes: dict[str, str] = {}
         self._coned_prior: dict[str, dict] = {}
         self._coned_last_tts: dict[str, float] = {}
+        self._coned_last_notify: dict[str, str] = {}
+        self._coned_overdue_since: dict[str, str] = {}
+        self._coned_banner_titles: dict[str, str] = {}
+        self._coned_banner_bodies: dict[str, str] = {}
+        self._coned_phases: dict[str, str] = {}
         self._coned_sensor_id: str = ""
         self._coned_ready: bool = False
         try:
@@ -362,6 +367,12 @@ class EnergyMonitor:
                         last_tts = 0.0
                     if last_tts > 0:
                         self._coned_last_tts[str(room_id)] = last_tts
+                    last_notify = str(row.get("last_notify") or "").strip()
+                    if last_notify:
+                        self._coned_last_notify[str(room_id)] = last_notify
+                    overdue_since = str(row.get("overdue_since") or "").strip()
+                    if overdue_since:
+                        self._coned_overdue_since[str(room_id)] = overdue_since
         except Exception:
             pass
         # Entities skipped while unavailable (debug log once until usable again)
@@ -1989,15 +2000,20 @@ class EnergyMonitor:
         import time
 
         from .coned_enforcement import (
-            CONED_BANNER_BODY,
-            CONED_BANNER_TITLE,
             CONED_NOTICE,
             CONED_TTS_INTERVAL_SECONDS,
             MODE_FORCE_OFF,
             MODE_WATT_LIMIT,
+            PHASE_ENFORCE,
+            PHASE_GRACE,
+            coned_enforcement_phase,
+            coned_template_values,
             controllable_switches,
             find_payee,
+            format_coned_text,
+            normalize_coned_config,
             parse_payees,
+            payee_days_past_due,
             payee_is_overdue,
             room_has_payee_link,
             room_id_of,
@@ -2007,7 +2023,9 @@ class EnergyMonitor:
             tts_message,
         )
 
-        settings = self.config_manager.energy_config.get("coned_integration") or {}
+        settings = normalize_coned_config(
+            self.config_manager.energy_config.get("coned_integration") or {}
+        )
         notices: dict[str, str] = {}
         limits: dict[str, int] = {}
         modes: dict[str, str] = {}
@@ -2022,6 +2040,11 @@ class EnergyMonitor:
             self._coned_limits = {}
             self._coned_force_off_rooms = set()
             self._coned_modes = {}
+            self._coned_banner_titles = {}
+            self._coned_banner_bodies = {}
+            self._coned_phases = {}
+            self._coned_last_notify = {}
+            self._coned_overdue_since = {}
             await self._async_save_coned_state()
             return
 
@@ -2045,7 +2068,26 @@ class EnergyMonitor:
                 user_id=str(room.get("coned_payee_id") or ""),
                 name=str(room.get("coned_payee_name") or ""),
             )
+            if not payee or not isinstance(payee, dict):
+                continue
             if not payee_is_overdue(payee):
+                continue
+            today_iso = dt_util.now().date().isoformat()
+            if rid not in self._coned_overdue_since:
+                self._coned_overdue_since[rid] = today_iso
+            days_late = payee_days_past_due(payee)
+            if days_late is None:
+                try:
+                    started = datetime.strptime(
+                        self._coned_overdue_since[rid][:10], "%Y-%m-%d"
+                    ).date()
+                    days_late = max(0, (dt_util.now().date() - started).days)
+                except (TypeError, ValueError):
+                    days_late = 0
+            phase = coned_enforcement_phase(
+                payee, settings.get("enforce_after_days"), days_late
+            )
+            if not phase:
                 continue
             mode = str(room.get("coned_mode") or MODE_WATT_LIMIT).strip().lower()
             if mode not in (MODE_WATT_LIMIT, MODE_FORCE_OFF):
@@ -2056,86 +2098,154 @@ class EnergyMonitor:
                 "payee": payee,
                 "mode": mode,
                 "watts": watts,
+                "phase": phase,
+                "days_late": days_late,
             }
 
-        previously_active = set(self._coned_prior) | set(self._coned_held) | set(
-            self._coned_force_off_rooms
-        ) | set(self._coned_limits)
+        previously_active = (
+            set(self._coned_prior)
+            | set(self._coned_held)
+            | set(self._coned_force_off_rooms)
+            | set(self._coned_limits)
+            | set(self._coned_notices)
+            | set(self._coned_last_notify)
+            | set(self._coned_overdue_since)
+        )
         for room_id in list(previously_active):
             if room_id not in active_rooms:
                 await self._coned_restore_room(room_id)
 
         now = time.time()
+        today = dt_util.now().date().isoformat()
         tts_settings = self.config_manager.energy_config.get("tts_settings") or {}
+        banner_titles: dict[str, str] = {}
+        banner_bodies: dict[str, str] = {}
+        phases: dict[str, str] = {}
+        notification_title = str(
+            tts_settings.get("notification_title") or "Home Energy"
+        ).strip() or "Home Energy"
         for room_id, plan in active_rooms.items():
             room = plan["room"]
             mode = plan["mode"]
-            modes[room_id] = mode
-            notices[room_id] = CONED_NOTICE
-            if room_id not in self._coned_prior:
-                self._coned_prior[room_id] = {
-                    "threshold": room.get("threshold", 0),
-                    "mode": mode,
-                }
-            prior_mode = str((self._coned_prior.get(room_id) or {}).get("mode") or "")
-            if prior_mode == MODE_FORCE_OFF and mode != MODE_FORCE_OFF:
-                await self._coned_restore_held_switches(room_id)
-            self._coned_prior[room_id]["mode"] = mode
-            held = set(self._coned_held.get(room_id) or ())
-            if mode == MODE_FORCE_OFF:
-                force_off.add(room_id)
-                for eid in controllable_switches(room, force_off=True):
-                    if self._smoke_is_holding(eid):
-                        held.add(eid)
-                        continue
-                    if self._coned_switch_on(eid):
-                        await self._async_appliance_power_set(eid, False)
-                        held.add(eid)
-                    elif eid in held:
-                        held.add(eid)
+            phase = plan["phase"]
+            phases[room_id] = phase
+            person = room_person(room)
+            person_name = (
+                self._get_person_friendly_name(person)
+                if person
+                else str((plan["payee"] or {}).get("name") or "")
+            )
+            template_vars = coned_template_values(
+                person_name=person_name,
+                payee=plan.get("payee"),
+                room_name=str(room.get("name") or ""),
+                enforce_after_days=settings.get("enforce_after_days"),
+                notification_title=notification_title,
+                days_late=plan.get("days_late"),
+            )
+            if phase == PHASE_GRACE:
+                title = format_coned_text(
+                    settings.get("grace_banner_title"), template_vars
+                ) or CONED_NOTICE
+                body = format_coned_text(
+                    settings.get("grace_banner_body"), template_vars
+                )
             else:
-                limits[room_id] = int(plan["watts"])
-                watts_now = self._sum_room_total_watts_only(room)
-                switches = controllable_switches(room, force_off=False)
-                if watts_now > float(plan["watts"]):
-                    for eid in switches:
-                        if not self._coned_switch_on(eid):
-                            continue
+                title = format_coned_text(
+                    settings.get("enforce_banner_title"), template_vars
+                ) or CONED_NOTICE
+                body = format_coned_text(
+                    settings.get("enforce_banner_body"), template_vars
+                )
+            notices[room_id] = title
+            banner_titles[room_id] = title
+            banner_bodies[room_id] = body
+            modes[room_id] = mode if phase == PHASE_ENFORCE else PHASE_GRACE
+
+            if phase == PHASE_GRACE:
+                if (
+                    room_id in self._coned_held
+                    or room_id in self._coned_limits
+                    or room_id in self._coned_force_off_rooms
+                    or room_id in self._coned_prior
+                ):
+                    await self._coned_restore_power_only(room_id)
+            else:
+                if room_id not in self._coned_prior:
+                    self._coned_prior[room_id] = {
+                        "threshold": room.get("threshold", 0),
+                        "mode": mode,
+                    }
+                prior_mode = str((self._coned_prior.get(room_id) or {}).get("mode") or "")
+                if prior_mode == MODE_FORCE_OFF and mode != MODE_FORCE_OFF:
+                    await self._coned_restore_held_switches(room_id)
+                self._coned_prior[room_id]["mode"] = mode
+                held = set(self._coned_held.get(room_id) or ())
+                if mode == MODE_FORCE_OFF:
+                    force_off.add(room_id)
+                    for eid in controllable_switches(room, force_off=True):
                         if self._smoke_is_holding(eid):
                             held.add(eid)
                             continue
-                        await self._async_appliance_power_set(eid, False)
-                        held.add(eid)
+                        if self._coned_switch_on(eid):
+                            await self._async_appliance_power_set(eid, False)
+                            held.add(eid)
+                        elif eid in held:
+                            held.add(eid)
                 else:
-                    # Keep switches ConEd already turned off until the payee is no longer overdue.
-                    held = {eid for eid in held if eid}
-            if held:
-                self._coned_held[room_id] = held
-            else:
-                self._coned_held.pop(room_id, None)
+                    limits[room_id] = int(plan["watts"])
+                    watts_now = self._sum_room_total_watts_only(room)
+                    switches = controllable_switches(room, force_off=False)
+                    if watts_now > float(plan["watts"]):
+                        for eid in switches:
+                            if not self._coned_switch_on(eid):
+                                continue
+                            if self._smoke_is_holding(eid):
+                                held.add(eid)
+                                continue
+                            await self._async_appliance_power_set(eid, False)
+                            held.add(eid)
+                    else:
+                        # Keep switches ConEd already turned off until the payee is no longer overdue.
+                        held = {eid for eid in held if eid}
+                if held:
+                    self._coned_held[room_id] = held
+                else:
+                    self._coned_held.pop(room_id, None)
 
-            last_tts = float(self._coned_last_tts.get(room_id) or 0)
-            if now - last_tts >= CONED_TTS_INTERVAL_SECONDS:
-                person = room_person(room)
-                person_name = (
-                    self._get_person_friendly_name(person)
-                    if person
-                    else str((plan["payee"] or {}).get("name") or "")
-                )
-                prefix = tts_settings.get("prefix", DEFAULT_TTS_PREFIX)
-                if self._tts_line_enabled(tts_settings, "coned"):
-                    await self._async_speak_appliance_automation_tts(
-                        room, tts_message(prefix, person_name)
+                last_tts = float(self._coned_last_tts.get(room_id) or 0)
+                if now - last_tts >= CONED_TTS_INTERVAL_SECONDS:
+                    prefix = tts_settings.get("prefix", DEFAULT_TTS_PREFIX)
+                    days_past_due = plan.get("days_late")
+                    if days_past_due is None:
+                        days_past_due = payee_days_past_due(plan.get("payee"))
+                    if self._tts_line_enabled(tts_settings, "coned"):
+                        await self._async_speak_appliance_automation_tts(
+                            room, tts_message(prefix, person_name, days_past_due)
+                        )
+                    self._coned_last_tts[room_id] = now
+
+            if settings.get("notify_enabled", True):
+                last_notify = str(self._coned_last_notify.get(room_id) or "")
+                if last_notify != today:
+                    await self._async_coned_daily_notify(
+                        room,
+                        person,
+                        settings,
+                        template_vars,
                     )
-                self._coned_last_tts[room_id] = now
+                    self._coned_last_notify[room_id] = today
 
         self._coned_notices = notices
         self._coned_limits = limits
         self._coned_modes = modes
         self._coned_force_off_rooms = force_off
+        self._coned_banner_titles = banner_titles
+        self._coned_banner_bodies = banner_bodies
+        self._coned_phases = phases
         # Keep banner copy available for the dashboard payload.
-        self._coned_banner_title = CONED_BANNER_TITLE
-        self._coned_banner_body = CONED_BANNER_BODY
+        self._coned_banner_title = next(iter(banner_titles.values()), CONED_NOTICE)
+        self._coned_banner_body = next(iter(banner_bodies.values()), "")
         try:
             await self.hass.async_add_executor_job(
                 save_json, self._coned_state_path(), self._coned_state_payload()
@@ -2149,14 +2259,19 @@ class EnergyMonitor:
             set(self._coned_held)
             | set(self._coned_prior)
             | set(self._coned_last_tts)
+            | set(self._coned_last_notify)
             | set(self._coned_force_off_rooms)
             | set(self._coned_limits)
+            | set(self._coned_notices)
+            | set(self._coned_overdue_since)
         )
         for room_id in room_ids:
             rooms[room_id] = {
                 "held": sorted(self._coned_held.get(room_id) or ()),
                 "prior": dict(self._coned_prior.get(room_id) or {}),
                 "last_tts": float(self._coned_last_tts.get(room_id) or 0),
+                "last_notify": str(self._coned_last_notify.get(room_id) or ""),
+                "overdue_since": str(self._coned_overdue_since.get(room_id) or ""),
                 "mode": self._coned_modes.get(room_id) or "",
             }
         return {"rooms": rooms, "sensor_id": self._coned_sensor_id}
@@ -2186,6 +2301,39 @@ class EnergyMonitor:
                 continue
             await self._async_appliance_power_set(eid, True)
 
+    async def _coned_restore_power_only(self, room_id: str) -> None:
+        """Undo watt-limit or force-off holds while the card banner stays up."""
+        await self._coned_restore_held_switches(room_id)
+        self._coned_force_off_rooms.discard(room_id)
+        self._coned_limits.pop(room_id, None)
+        self._coned_prior.pop(room_id, None)
+        self._coned_last_tts.pop(room_id, None)
+
+    async def _async_coned_daily_notify(
+        self,
+        room: dict,
+        person: str,
+        settings: dict,
+        template_vars: dict,
+    ) -> bool:
+        """Send one ConEd reminder per day through the person's notify target."""
+        tts_settings = self.config_manager.energy_config.get("tts_settings") or {}
+        if not tts_settings.get("notify_integration_auto", True):
+            return False
+        if not person:
+            return False
+        from .coned_enforcement import format_coned_text
+
+        title = format_coned_text(settings.get("notify_title"), template_vars)
+        message = format_coned_text(settings.get("notify_message"), template_vars)
+        if not title:
+            title = "ConEdison reminder"
+        if not message:
+            return False
+        return await self._async_send_mobile_notification_to_person(
+            person, title, message
+        )
+
     async def _coned_restore_room(self, room_id: str) -> None:
         held = list(self._coned_held.pop(room_id, ()) or ())
         self._coned_force_off_rooms.discard(room_id)
@@ -2194,6 +2342,11 @@ class EnergyMonitor:
         self._coned_modes.pop(room_id, None)
         self._coned_prior.pop(room_id, None)
         self._coned_last_tts.pop(room_id, None)
+        self._coned_last_notify.pop(room_id, None)
+        self._coned_overdue_since.pop(room_id, None)
+        self._coned_banner_titles.pop(room_id, None)
+        self._coned_banner_bodies.pop(room_id, None)
+        self._coned_phases.pop(room_id, None)
         for eid in held:
             if (
                 self._smoke_is_holding(eid)
@@ -2204,15 +2357,26 @@ class EnergyMonitor:
             await self._async_appliance_power_set(eid, True)
 
     async def _coned_release_all(self) -> None:
-        room_ids = set(self._coned_held) | set(self._coned_prior) | set(
-            self._coned_force_off_rooms
-        ) | set(self._coned_limits)
+        room_ids = (
+            set(self._coned_held)
+            | set(self._coned_prior)
+            | set(self._coned_force_off_rooms)
+            | set(self._coned_limits)
+            | set(self._coned_notices)
+            | set(self._coned_last_notify)
+            | set(self._coned_overdue_since)
+        )
         for room_id in list(room_ids):
             await self._coned_restore_room(room_id)
         self._coned_force_off_rooms = set()
         self._coned_limits = {}
         self._coned_notices = {}
         self._coned_modes = {}
+        self._coned_banner_titles = {}
+        self._coned_banner_bodies = {}
+        self._coned_phases = {}
+        self._coned_last_notify = {}
+        self._coned_overdue_since = {}
 
     async def _coned_on_switch_turned_on(self, event: Event) -> None:
         """Keep force-off rooms off, matching keep-on in reverse."""
