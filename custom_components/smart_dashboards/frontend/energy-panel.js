@@ -249,6 +249,7 @@ class EnergyPanel extends HTMLElement {
     this._config = null;
     this._entities = null;
     this._powerData = null;
+    this._conedStatus = null;
     this._showSettings = false;
     this._settingsTab = 'rooms'; // 'rooms' | 'tts' | 'notifications' | 'statistics' | 'efficiency' | 'enforcement' | 'zone-health' | 'integrations'
     this._settingsDirty = false; // Phase 5 UX: unsaved-changes guard for settings
@@ -500,6 +501,11 @@ class EnergyPanel extends HTMLElement {
       this._entities.switches = switchesResult.switches || [];
       this._entities.binary_sensors = this._entities.binary_sensors || [];
       this._areas = areasResult.areas || [];
+      try {
+        this._conedStatus = await this._hass.callWS({ type: 'smart_dashboards/get_coned_status' });
+      } catch (err) {
+        this._conedStatus = null;
+      }
       await this._loadPowerData({ force: silent });
       if (silent) {
         if (this._showSettings) {
@@ -4598,6 +4604,41 @@ class EnergyPanel extends HTMLElement {
         line-height: 1.35;
       }
 
+      .room-content--coned {
+        min-height: 92px;
+      }
+
+      .room-coned-banner {
+        position: absolute;
+        inset: 0;
+        z-index: 4;
+        display: flex;
+        flex-direction: column;
+        justify-content: center;
+        gap: 6px;
+        padding: 12px 14px;
+        background: rgba(17, 17, 17, 0.92);
+        border-top: 1px solid rgba(255, 152, 0, 0.35);
+        color: var(--primary-text-color);
+        text-align: left;
+      }
+
+      .room-coned-banner-title {
+        margin: 0;
+        font-size: 13px;
+        font-weight: 700;
+        line-height: 1.3;
+        color: var(--panel-warning, #ff9800);
+      }
+
+      .room-coned-banner-body {
+        margin: 0;
+        font-size: 12px;
+        font-weight: 500;
+        line-height: 1.4;
+        color: var(--primary-text-color);
+      }
+
       .room-threshold-pill {
         display: inline-flex;
         align-items: center;
@@ -5211,6 +5252,7 @@ class EnergyPanel extends HTMLElement {
       }
 
       .room-content {
+        position: relative;
         padding: 10px 12px;
         border-radius: 0 0 10px 10px;
         overflow-x: auto;
@@ -11894,9 +11936,17 @@ class EnergyPanel extends HTMLElement {
       (budget.showSeparateBudget ? '; bright blue tick + label = daily budget' : '') +
       '; grey ticks = voice alert tiers';
 
-    const thresholdPill = room.threshold > 0
-      ? `<span class="room-threshold-pill has-tooltip" title="Room power threshold: spoken alert when exceeded">
-           <svg viewBox="0 0 24 24">${icons.warning}</svg>${room.threshold} W
+    const conedLimit = Number(roomData.coned_watt_limit);
+    const shownThreshold = Number.isFinite(conedLimit) && conedLimit > 0
+      ? conedLimit
+      : room.threshold;
+    const thresholdPill = shownThreshold > 0
+      ? `<span class="room-threshold-pill has-tooltip" title="${
+          Number.isFinite(conedLimit) && conedLimit > 0
+            ? 'ConEdison room watt limit is active'
+            : 'Room power threshold: spoken alert when exceeded'
+        }">
+           <svg viewBox="0 0 24 24">${icons.warning}</svg>${shownThreshold} W
          </span>`
       : '';
 
@@ -12001,11 +12051,15 @@ class EnergyPanel extends HTMLElement {
           </div>
         </div>
 
-        <div class="room-content">
-          ${roomData.coned_notice ? `<div class="room-coned-note">${escHtmlText(roomData.coned_notice)}</div>` : ''}
+        <div class="room-content${roomData.coned_notice ? ' room-content--coned' : ''}">
           <div class="outlets-grid">
             ${(room.outlets || []).map((device, oi) => this._renderDeviceCard(device, oi, (roomData.outlets || [])[oi])).join('')}
           </div>
+          ${roomData.coned_notice ? `
+          <div class="room-coned-banner" role="status" aria-live="polite">
+            <p class="room-coned-banner-title">${escHtmlText(roomData.coned_banner_title || roomData.coned_notice || 'Check the ConEdison application')}</p>
+            <p class="room-coned-banner-body">${escHtmlText(roomData.coned_banner_body || 'Open the Con Ed application to review your bill and pay your share.')}</p>
+          </div>` : ''}
         </div>
 
         <div class="room-footer">
@@ -12875,120 +12929,199 @@ class EnergyPanel extends HTMLElement {
     }
   }
 
-  _conedPayeesFromSensor(sensorId) {
-    const state = sensorId ? this._hass?.states?.[sensorId] : null;
-    const attrs = state?.attributes || {};
-    const lists = [];
-    const take = (value) => {
-      if (Array.isArray(value)) lists.push(...value);
-      else if (typeof value === 'string' && value.trim().startsWith('[')) {
-        try {
-          const parsed = JSON.parse(value);
-          if (Array.isArray(parsed)) lists.push(...parsed);
-        } catch (err) { /* ignore unreadable sensor text */ }
+  _conedMoney(value) {
+    if (value == null || value === '') return null;
+    const amount = Number(String(value).replace(/[$,]/g, ''));
+    return Number.isFinite(amount) ? amount : null;
+  }
+
+  _conedParseList(value) {
+    if (Array.isArray(value)) return value.filter((row) => row && typeof row === 'object');
+    if (typeof value === 'string' && value.trim().startsWith('[')) {
+      try {
+        const parsed = JSON.parse(value);
+        return Array.isArray(parsed) ? parsed.filter((row) => row && typeof row === 'object') : [];
+      } catch (err) {
+        return [];
       }
-    };
-    ['payees', 'payee_summaries', 'payee_summary', 'summary'].forEach((key) => take(attrs[key]));
+    }
+    return [];
+  }
+
+  _conedParseMap(value) {
+    let mapping = value;
+    if (typeof value === 'string' && value.trim().startsWith('{')) {
+      try { mapping = JSON.parse(value); } catch (err) { mapping = null; }
+    }
+    if (!mapping || typeof mapping !== 'object' || Array.isArray(mapping)) return [];
+    return Object.entries(mapping).map(([key, row]) => {
+      if (!row || typeof row !== 'object') return null;
+      return { ...row, user_id: row.user_id ?? key };
+    }).filter(Boolean);
+  }
+
+  _conedPayeesFromState(state) {
+    const attrs = state?.attributes || {};
+    const rows = [];
+    ['payees', 'payee_summaries', 'payee_summary', 'summary'].forEach((key) => {
+      rows.push(...this._conedParseList(attrs[key]));
+    });
+    rows.push(...this._conedParseMap(attrs.payees_by_id));
     ['latest', 'bill', 'data'].forEach((key) => {
       const block = attrs[key];
       if (block && typeof block === 'object') {
-        take(block.payees);
-        take(block.payee_summaries);
+        rows.push(...this._conedParseList(block.payees));
+        rows.push(...this._conedParseList(block.payee_summaries));
+        rows.push(...this._conedParseMap(block.payees_by_id));
       }
     });
-    if (!lists.length) take(state?.state);
-    const seen = new Set();
-    const rows = [];
-    lists.forEach((row) => {
-      if (!row || typeof row !== 'object') return;
+    if (!rows.length) {
+      rows.push(...this._conedParseList(state?.state));
+      rows.push(...this._conedParseMap(state?.state));
+    }
+    const seenIds = new Set();
+    const seenNames = new Set();
+    const found = [];
+    rows.forEach((row) => {
       const name = String(row.name || row.payee_name || row.payee || '').trim();
-      const raw = row.current_balance ?? row.balance ?? row.amount_owed ?? row.remaining_balance ?? row.remaining;
-      const balance = Number(String(raw ?? '').replace(/[$,]/g, ''));
-      const key = name.toLowerCase();
-      if (!name || !Number.isFinite(balance) || seen.has(key)) return;
-      seen.add(key);
-      rows.push({ name, balance });
+      const userId = String(row.user_id ?? row.id ?? row.payee_id ?? '').trim();
+      if (!name && !userId) return;
+      const balance = this._conedMoney(row.balance ?? row.amount_due ?? row.amount_to_pay ?? row.current_balance ?? row.amount_owed);
+      const share = this._conedMoney(row.share_of_bill ?? row.share ?? row.current_share);
+      if (balance == null && share == null) return;
+      const idKey = userId.toLowerCase();
+      const nameKey = name.toLowerCase();
+      if (idKey && seenIds.has(idKey)) return;
+      if (nameKey && seenNames.has(nameKey)) return;
+      if (idKey) seenIds.add(idKey);
+      if (nameKey) seenNames.add(nameKey);
+      found.push({
+        name: name || `Payee ${userId}`,
+        user_id: userId,
+        balance,
+        amount_due: this._conedMoney(row.amount_due),
+        amount_to_pay: this._conedMoney(row.amount_to_pay),
+        share_of_bill: share,
+        days_owing: row.days_owing,
+        owing_since: row.owing_since || '',
+        status: row.status || '',
+        responsibility_percent: this._conedMoney(row.responsibility_percent),
+      });
     });
-    return rows;
+    return found;
   }
 
-  _conedPersonOptions(selected) {
-    const persons = Array.isArray(this._entities?.persons) ? this._entities.persons : [];
-    const ids = persons
-      .map((person) => person.entity_id)
-      .filter((id) => String(id || '').startsWith('person.'));
-    if (selected && !ids.includes(selected)) ids.unshift(selected);
-    return [`<option value="">Select a person</option>`].concat(ids.map((id) => {
-      const person = persons.find((row) => row.entity_id === id);
-      const label = person?.friendly_name || id;
-      return `<option value="${escapeAttr(id)}" ${id === selected ? 'selected' : ''}>${escapeHtml(label)}</option>`;
-    })).join('');
+  _conedPayeesFromSensor(sensorId) {
+    const state = sensorId ? this._hass?.states?.[sensorId] : null;
+    return this._conedPayeesFromState(state);
   }
 
-  _conedPayeeRow(row = {}) {
-    const name = row.payee_name || '';
-    const person = row.person_entity || '';
-    const amount = row.amount ?? 50;
-    const hours = row.hours ?? 24;
-    const watts = row.watt_limit ?? 300;
+  _conedSensorScore(entityId, state) {
+    const attrs = state?.attributes || {};
+    const eid = String(entityId || '').toLowerCase();
+    const friendly = String(attrs.friendly_name || '').toLowerCase();
+    let score = 0;
+    if (friendly.includes('payee summary') || friendly.includes('coned connect payee')) score += 50;
+    if (friendly.includes('payee') && (friendly.includes('coned') || friendly.includes('con ed') || friendly.includes('conedison') || friendly.includes('con edison'))) score += 30;
+    if (eid.includes('payee') && (eid.includes('coned') || eid.includes('con_ed') || eid.includes('conedison'))) score += 20;
+    else if (eid.includes('payee_summary') || eid.includes('payee-summary')) score += 15;
+    if (attrs.payees != null) score += 20;
+    if (attrs.payees_by_id != null) score += 20;
+    if (attrs.bill_cycle_date != null) score += 10;
+    if (this._conedPayeesFromState(state).some((row) => row.share_of_bill != null)) score += 15;
+    return score;
+  }
+
+  _discoverConedPayeeSensor() {
+    const backendId = String(this._conedStatus?.sensor_id || '').trim();
+    if (backendId.startsWith('sensor.')) return backendId;
+    const preferred = String(this._config?.coned_integration?.payee_sensor || '').trim();
+    const states = this._hass?.states || {};
+    let bestId = '';
+    let bestScore = 0;
+    let preferredScore = 0;
+    Object.keys(states).forEach((entityId) => {
+      if (!entityId.startsWith('sensor.')) return;
+      const score = this._conedSensorScore(entityId, states[entityId]);
+      if (score < 30) return;
+      if (score > bestScore) {
+        bestScore = score;
+        bestId = entityId;
+      }
+      if (preferred && entityId === preferred) preferredScore = score;
+    });
+    if (preferred && preferredScore >= 30) return preferred;
+    return bestId;
+  }
+
+  async _refreshConedStatus() {
+    if (!this._hass) return;
+    try {
+      this._conedStatus = await this._hass.callWS({ type: 'smart_dashboards/get_coned_status' });
+    } catch (err) {
+      this._conedStatus = this._conedStatus || null;
+    }
+  }
+
+  _conedIntegrationReady() {
+    if (this._conedStatus && typeof this._conedStatus.ready === 'boolean') {
+      return this._conedStatus.ready === true;
+    }
+    if (this._config?.coned_integration?.enabled !== true) return false;
+    const sensorId = this._discoverConedPayeeSensor();
+    if (!sensorId) return false;
+    const state = this._hass?.states?.[sensorId];
+    const raw = String(state?.state || '').toLowerCase();
+    if (!state || raw === 'unavailable' || raw === 'unknown') return false;
+    return this._conedSensorScore(sensorId, state) >= 30 || this._conedPayeesFromState(state).length > 0;
+  }
+
+  _conedPayeeSummaryHtml(payees) {
+    if (!payees.length) {
+      return '<div class="smoke-found">No payee rows on the summary sensor yet.</div>';
+    }
     return `
-      <div class="coned-payee-row" style="display:flex; flex-wrap:wrap; gap:8px; align-items:flex-end; margin-bottom:12px;">
-        <div class="form-group" style="margin:0; flex:1 1 140px;">
-          <label class="form-label">Payee name</label>
-          <input type="text" class="form-input coned-payee-name" value="${escapeAttr(name)}" placeholder="Tom">
-        </div>
-        <div class="form-group" style="margin:0; flex:1 1 160px;">
-          <label class="form-label">Person</label>
-          <select class="form-input coned-person">${this._conedPersonOptions(person)}</select>
-        </div>
-        <div class="form-group" style="margin:0; flex:1 1 90px;">
-          <label class="form-label">Amount ($)</label>
-          <input type="number" class="form-input coned-amount" min="0" step="0.01" value="${escapeAttr(amount)}">
-        </div>
-        <div class="form-group" style="margin:0; flex:1 1 80px;">
-          <label class="form-label">Hours</label>
-          <input type="number" class="form-input coned-hours" min="1" max="720" step="1" value="${escapeAttr(hours)}">
-        </div>
-        <div class="form-group" style="margin:0; flex:1 1 90px;">
-          <label class="form-label">Watt limit</label>
-          <input type="number" class="form-input coned-watts" min="50" max="5000" step="10" value="${escapeAttr(watts)}">
-        </div>
-        <button type="button" class="icon-btn danger coned-remove-payee" title="Remove payee" style="margin-bottom: 2px;">
-          <svg viewBox="0 0 24 24">${icons.delete}</svg>
-        </button>
+      <div class="coned-payee-summary" style="display:flex; flex-direction:column; gap:8px; margin-top:10px;">
+        ${payees.map((row) => {
+          const owed = row.balance == null ? '—' : `$${Number(row.balance).toFixed(2)}`;
+          const share = row.share_of_bill == null ? '—' : `$${Number(row.share_of_bill).toFixed(2)}`;
+          const since = row.owing_since ? ` since ${escapeHtml(String(row.owing_since))}` : '';
+          const days = row.days_owing != null && row.days_owing !== '' ? `, ${escapeHtml(String(row.days_owing))} days owing` : '';
+          return `<div class="smoke-found">${escapeHtml(row.name)} owes ${owed} (share ${share})${since}${days}${row.status ? ` · ${escapeHtml(String(row.status))}` : ''}</div>`;
+        }).join('')}
       </div>
     `;
   }
 
   _renderIntegrationsSettings() {
     const cfg = this._config?.coned_integration || {};
-    const sensor = cfg.payee_sensor || 'sensor.coned_payee_summary';
-    const payees = Array.isArray(cfg.payees) ? cfg.payees : [];
-    const found = this._conedPayeesFromSensor(sensor);
-    const foundText = found.length
-      ? found.map((row) => `${row.name} $${row.balance.toFixed(2)}`).join(', ')
-      : 'No payee balances on that sensor yet.';
+    const sensor = this._discoverConedPayeeSensor() || cfg.payee_sensor || '';
+    const state = sensor ? this._hass?.states?.[sensor] : null;
+    const payees = Array.isArray(this._conedStatus?.payees) && this._conedStatus.payees.length
+      ? this._conedStatus.payees
+      : this._conedPayeesFromState(state);
+    const ready = this._conedIntegrationReady();
+    const foundText = sensor
+      ? `Found ${sensor}${ready ? '' : ' (waiting for a usable payee summary)'}`
+      : 'Payee summary sensor not found yet. It is detected automatically from ConEd Connect.';
     return `
       <div class="card">
         <div class="card-header">
           <h2 class="card-title">Con Edison</h2>
         </div>
         <p style="color: var(--secondary-text-color); font-size: 12px; margin-bottom: 14px;">
-          Uses the Con Edison add-on's payee summary. When a payee's balance stays at or above the amount for the set hours, their room is held to the watt limit. If they are the only person home, rooms with no person attached use that same limit. There is no spoken alert and no phone notification. Their room card says to check the Con Edison app. Outlets that were on come back when the balance drops below the amount.
+          Uses the ConEd Connect payee summary as the source of truth. After this is enabled and the sensor is found, rooms with a person assigned can be linked to a payee. If that payee owes more than their current share of the bill, the room is limited or turned off until the balance is back at or under the share.
         </p>
         <label class="smoke-cut-row" style="margin-bottom: 12px;">
           <input type="checkbox" id="coned-enabled" ${cfg.enabled ? 'checked' : ''}>
-          <span>Enable Con Edison balance limits</span>
+          <span>Enable Con Edison payee enforcement</span>
         </label>
         <div class="form-group">
           <label class="form-label">Payee summary sensor</label>
-          ${this._renderEntityAutocomplete(sensor, 'sensor', 'coned', 'coned-payee-sensor', 'sensor.coned_payee_summary')}
           <div class="smoke-found" id="coned-sensor-preview">${escapeHtml(foundText)}</div>
+          <input type="hidden" class="coned-payee-sensor" value="${escapeAttr(sensor)}">
+          ${this._conedPayeeSummaryHtml(payees)}
         </div>
-        <div id="coned-payee-list">
-          ${payees.map((row) => this._conedPayeeRow(row)).join('')}
-        </div>
-        <button type="button" class="btn btn-secondary" id="coned-add-payee">Add payee</button>
       </div>
     `;
   }
@@ -12998,31 +13131,14 @@ class EnergyPanel extends HTMLElement {
     if (!tab) {
       return this._config?.coned_integration || {
         enabled: false,
-        payee_sensor: 'sensor.coned_payee_summary',
-        payees: [],
+        payee_sensor: '',
       };
     }
-    const sensor = (tab.querySelector('.entity-datalist-input.coned-payee-sensor') || tab.querySelector('.coned-payee-sensor'))?.value?.trim() || '';
-    const payees = [];
-    tab.querySelectorAll('.coned-payee-row').forEach((row) => {
-      const name = row.querySelector('.coned-payee-name')?.value?.trim() || '';
-      const person = row.querySelector('.coned-person')?.value?.trim() || '';
-      if (!name || !person.startsWith('person.')) return;
-      const amount = Number(row.querySelector('.coned-amount')?.value);
-      const hours = parseInt(row.querySelector('.coned-hours')?.value, 10);
-      const watts = parseInt(row.querySelector('.coned-watts')?.value, 10);
-      payees.push({
-        payee_name: name,
-        person_entity: person,
-        amount: Number.isFinite(amount) ? Math.max(0, amount) : 0,
-        hours: Number.isFinite(hours) ? Math.max(1, Math.min(720, hours)) : 24,
-        watt_limit: Number.isFinite(watts) ? Math.max(50, Math.min(5000, watts)) : 300,
-      });
-    });
+    const sensor = this._discoverConedPayeeSensor()
+      || (tab.querySelector('.coned-payee-sensor')?.value || '').trim();
     return {
       enabled: tab.querySelector('#coned-enabled')?.checked === true,
-      payee_sensor: sensor.startsWith('sensor.') ? sensor : 'sensor.coned_payee_summary',
-      payees,
+      payee_sensor: sensor.startsWith('sensor.') ? sensor : '',
     };
   }
 
@@ -13030,27 +13146,103 @@ class EnergyPanel extends HTMLElement {
     const tab = this.shadowRoot.querySelector('#tab-integrations');
     if (!tab || tab.dataset.conedBound === '1') return;
     tab.dataset.conedBound = '1';
-    const list = tab.querySelector('#coned-payee-list');
-    tab.querySelector('#coned-add-payee')?.addEventListener('click', (event) => {
-      event.preventDefault();
-      list?.insertAdjacentHTML('beforeend', this._conedPayeeRow());
+  }
+
+  _conedPayeeOptions(selectedId, selectedName) {
+    const sensorId = this._discoverConedPayeeSensor();
+    const payees = Array.isArray(this._conedStatus?.payees) && this._conedStatus.payees.length
+      ? this._conedStatus.payees
+      : this._conedPayeesFromSensor(sensorId);
+    const selected = String(selectedId || '').trim();
+    const selectedLabel = String(selectedName || '').trim();
+    const options = [`<option value="">None</option>`];
+    payees.forEach((row) => {
+      const id = String(row.user_id || row.name || '');
+      const isSelected = (selected && (id === selected || String(row.user_id) === selected))
+        || (!selected && selectedLabel && row.name === selectedLabel);
+      options.push(
+        `<option value="${escapeAttr(id)}" data-payee-name="${escapeAttr(row.name)}" ${isSelected ? 'selected' : ''}>${escapeHtml(row.name)}</option>`
+      );
     });
-    tab.addEventListener('click', (event) => {
-      const button = event.target.closest('.coned-remove-payee');
-      if (!button || !tab.contains(button)) return;
-      event.preventDefault();
-      button.closest('.coned-payee-row')?.remove();
-    });
-    const sensorInput = tab.querySelector('.coned-payee-sensor');
-    sensorInput?.addEventListener('change', () => {
-      const preview = tab.querySelector('#coned-sensor-preview');
-      const found = this._conedPayeesFromSensor(sensorInput.value.trim());
-      if (preview) {
-        preview.textContent = found.length
-          ? found.map((row) => `${row.name} $${row.balance.toFixed(2)}`).join(', ')
-          : 'No payee balances on that sensor yet.';
-      }
-    });
+    return options.join('');
+  }
+
+  _renderRoomConedSection(room) {
+    const ready = this._conedIntegrationReady();
+    const person = String(room?.presence_person_entity || '').trim();
+    const show = ready && person.startsWith('person.');
+    const mode = room?.coned_mode === 'force_off' ? 'force_off' : 'watt_limit';
+    const watts = room?.coned_watt_limit ?? 100;
+    return `
+      <div class="room-coned-settings" style="display:${show ? 'block' : 'none'};">
+        <div class="divider" style="margin: 16px 0;"></div>
+        <h4 style="margin: 0 0 8px; font-size: 11px; color: var(--secondary-text-color);">ConEdison payee</h4>
+        <p class="tts-msg-desc" style="margin-bottom: 12px;">
+          Link this room to a payee from the ConEd Connect summary. If that payee owes more than their current share of the bill, this room is limited or turned off until they pay down to the share.
+        </p>
+        <div class="form-group" style="margin-bottom: 12px;">
+          <label class="form-label">Payee</label>
+          <select class="form-select room-coned-payee">${this._conedPayeeOptions(room?.coned_payee_id, room?.coned_payee_name)}</select>
+        </div>
+        <div class="form-group" style="margin-bottom: 12px;">
+          <label class="form-label">When overdue</label>
+          <select class="form-select room-coned-mode">
+            <option value="watt_limit" ${mode === 'watt_limit' ? 'selected' : ''}>Set room watt limit</option>
+            <option value="force_off" ${mode === 'force_off' ? 'selected' : ''}>Turn the entire room off</option>
+          </select>
+        </div>
+        <div class="form-group room-coned-watts-wrap" style="margin-bottom: 12px; display:${mode === 'watt_limit' ? 'block' : 'none'};">
+          <label class="form-label">Watt limit</label>
+          <input type="number" class="form-input room-coned-watts" min="50" max="5000" step="10" value="${escapeAttr(watts)}">
+          <div class="tts-msg-desc" style="margin-top: 4px;">Default 100 W. The previous room limit is restored when the payee is no longer over their share.</div>
+        </div>
+      </div>
+    `;
+  }
+
+  _collectRoomConedFromCard(card, originalRoom) {
+    const section = card?.querySelector('.room-coned-settings');
+    if (!section || section.style.display === 'none') {
+      return {
+        coned_payee_id: originalRoom?.coned_payee_id || '',
+        coned_payee_name: originalRoom?.coned_payee_name || '',
+        coned_mode: originalRoom?.coned_mode === 'force_off' ? 'force_off' : 'watt_limit',
+        coned_watt_limit: originalRoom?.coned_watt_limit ?? 100,
+      };
+    }
+    const select = section.querySelector('.room-coned-payee');
+    const option = select?.selectedOptions?.[0];
+    const payeeId = (select?.value || '').trim();
+    const payeeName = (option?.dataset?.payeeName || option?.textContent || '').trim();
+    const mode = section.querySelector('.room-coned-mode')?.value === 'force_off' ? 'force_off' : 'watt_limit';
+    const watts = parseInt(section.querySelector('.room-coned-watts')?.value, 10);
+    const person = (card.querySelector('.room-presence-person')?.value || '').trim();
+    if (!person.startsWith('person.') || !payeeId) {
+      return {
+        coned_payee_id: '',
+        coned_payee_name: '',
+        coned_mode: mode,
+        coned_watt_limit: Number.isFinite(watts) ? Math.max(50, Math.min(5000, watts)) : 100,
+      };
+    }
+    return {
+      coned_payee_id: payeeId,
+      coned_payee_name: payeeName === 'None' ? '' : payeeName,
+      coned_mode: mode,
+      coned_watt_limit: Number.isFinite(watts) ? Math.max(50, Math.min(5000, watts)) : 100,
+    };
+  }
+
+  _syncRoomConedSection(card) {
+    if (!card) return;
+    const section = card.querySelector('.room-coned-settings');
+    if (!section) return;
+    const person = (card.querySelector('.room-presence-person')?.value || '').trim();
+    const show = this._conedIntegrationReady() && person.startsWith('person.');
+    section.style.display = show ? 'block' : 'none';
+    const mode = section.querySelector('.room-coned-mode')?.value;
+    const wattsWrap = section.querySelector('.room-coned-watts-wrap');
+    if (wattsWrap) wattsWrap.style.display = mode === 'force_off' ? 'none' : 'block';
   }
 
   _renderSettings(styles) {
@@ -15198,6 +15390,59 @@ class EnergyPanel extends HTMLElement {
     ) {
       device.keep_on = item.querySelector('.keep-on-appliance')?.checked === true;
     }
+  }
+
+  _renderAcAutoOffRow(enabled, minutes, fieldId) {
+    const shown = enabled ? 'block' : 'none';
+    const mins = minutes === '' || minutes == null ? '' : String(minutes);
+    return `
+      <div class="form-group" style="margin-top: 12px;">
+        <label class="toggle-row">
+          <input type="checkbox" class="form-checkbox ac-auto-off-enabled" ${enabled ? 'checked' : ''} aria-controls="${fieldId}-wrap">
+          <span class="toggle-label">Auto-off</span>
+        </label>
+        <div class="tts-msg-desc" style="margin-top: 4px;">Turn this air conditioner off after it has been on continuously for the time below.</div>
+        <div class="ac-auto-off-fields" id="${fieldId}-wrap" style="display: ${shown}; margin-top: 8px;">
+          <label class="form-label" for="${fieldId}">Turn off after (minutes)</label>
+          <input type="number" class="form-input ac-auto-off-minutes" id="${fieldId}" value="${mins}" min="1" max="1440" step="1" placeholder="60" inputmode="numeric" aria-describedby="${fieldId}-help">
+          <div class="tts-msg-desc" id="${fieldId}-help" style="margin-top: 4px;">Required when auto-off is enabled. Use 1 to 1440 minutes. The timer resets if the air conditioner is turned off first.</div>
+        </div>
+      </div>
+    `;
+  }
+
+  _applyAcAutoOffFromItemToDevice(item, device) {
+    if (device.type !== 'minisplit') return;
+    const enabled = item.querySelector('.ac-auto-off-enabled')?.checked === true;
+    const raw = (item.querySelector('.ac-auto-off-minutes')?.value ?? '').trim();
+    device.ac_auto_off_enabled = enabled;
+    if (raw === '') {
+      device.ac_auto_off_minutes = enabled ? 60 : null;
+      return;
+    }
+    const parsed = parseInt(raw, 10);
+    if (!Number.isFinite(parsed)) {
+      device.ac_auto_off_minutes = enabled ? 60 : null;
+      return;
+    }
+    device.ac_auto_off_minutes = Math.max(1, Math.min(1440, parsed));
+  }
+
+  _acAutoOffValidationError(root) {
+    const scope = root || this.shadowRoot;
+    if (!scope) return '';
+    const items = scope.querySelectorAll('.outlet-settings-item[data-device-type="minisplit"]');
+    for (const item of items) {
+      const enabled = item.querySelector('.ac-auto-off-enabled')?.checked === true;
+      if (!enabled) continue;
+      const name = (item.querySelector('.outlet-name')?.value || '').trim() || 'Air conditioner';
+      const raw = (item.querySelector('.ac-auto-off-minutes')?.value ?? '').trim();
+      const parsed = parseInt(raw, 10);
+      if (raw === '' || !Number.isFinite(parsed) || parsed < 1 || parsed > 1440) {
+        return `${name}: enter how many minutes the air conditioner may stay on (1–1440).`;
+      }
+    }
+    return '';
   }
 
   _applyVentLikePowerFromItem(item, device) {
@@ -19431,6 +19676,8 @@ class EnergyPanel extends HTMLElement {
 
           ${this._renderRoomPresenceSection(room, index)}
 
+          ${this._renderRoomConedSection(room)}
+
           <div class="divider"></div>
 
           <div style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 8px;">
@@ -20207,6 +20454,11 @@ class EnergyPanel extends HTMLElement {
   _renderMinisplitSettings(device, deviceIndex, powerSensors, roomIndex, isCollapsed = true) {
     const displayName = device.name || 'Unnamed Mini-Split';
     const collapsedClass = isCollapsed ? 'collapsed' : '';
+    const acAutoOffOn = device.ac_auto_off_enabled === true;
+    const acAutoOffMins = device.ac_auto_off_minutes != null && device.ac_auto_off_minutes !== ''
+      ? device.ac_auto_off_minutes
+      : (acAutoOffOn ? 60 : '');
+    const acAutoOffFieldId = `ac-auto-off-minutes-${roomIndex}-${deviceIndex}`;
     return `
       <div class="outlet-settings-item ${collapsedClass}" data-outlet-index="${deviceIndex}" data-room-index="${roomIndex}" data-device-type="minisplit" draggable="true">
         <div class="outlet-settings-bar">
@@ -20270,8 +20522,9 @@ class EnergyPanel extends HTMLElement {
               ${this._renderKeepOnRow(
                 'keep-on-appliance',
                 !!device.keep_on,
-                this._keepOnHelpText(),
+                this._keepOnHelpText() + ' Runtime auto-off still turns this air conditioner off after the configured on-time. Keep on stays paused until it is turned on again.',
               )}
+              ${this._renderAcAutoOffRow(acAutoOffOn, acAutoOffMins, acAutoOffFieldId)}
             </div>
           </div>
         </div>
@@ -21309,7 +21562,16 @@ class EnergyPanel extends HTMLElement {
       sel.addEventListener('change', () => {
         const card = sel.closest('.room-settings-card');
         this._syncRoomPresenceLiveStrip(card);
+        this._syncRoomConedSection(card);
       });
+    });
+    this.shadowRoot.querySelectorAll('.room-coned-mode').forEach((sel) => {
+      sel.addEventListener('change', () => {
+        this._syncRoomConedSection(sel.closest('.room-settings-card'));
+      });
+    });
+    this.shadowRoot.querySelectorAll('.room-settings-card').forEach((card) => {
+      this._syncRoomConedSection(card);
     });
 
     // Room card drag-and-drop for reordering
@@ -21657,6 +21919,10 @@ class EnergyPanel extends HTMLElement {
       presence_person_entity: null,
       presence_zone_entities: [],
       room_icon: null,
+      coned_payee_id: '',
+      coned_payee_name: '',
+      coned_mode: 'watt_limit',
+      coned_watt_limit: 100,
       outlets: [],
     };
     
@@ -21712,6 +21978,28 @@ class EnergyPanel extends HTMLElement {
         }
       });
     }
+
+    const saveBtn = newCard.querySelector('.room-save-btn');
+    if (saveBtn) {
+      saveBtn.addEventListener('click', async () => {
+        const roomIndex = parseInt(saveBtn.dataset.index, 10);
+        await this._saveSingleRoom(roomIndex);
+      });
+    }
+    const personSel = newCard.querySelector('.room-presence-person');
+    if (personSel) {
+      personSel.addEventListener('change', () => {
+        this._syncRoomPresenceLiveStrip(newCard);
+        this._syncRoomConedSection(newCard);
+      });
+    }
+    const conedMode = newCard.querySelector('.room-coned-mode');
+    if (conedMode) {
+      conedMode.addEventListener('change', () => {
+        this._syncRoomConedSection(newCard);
+      });
+    }
+    this._syncRoomConedSection(newCard);
 
     // Auto-expand
     toggleBtn.click();
@@ -21776,6 +22064,8 @@ class EnergyPanel extends HTMLElement {
     if (deviceType === 'minisplit') {
       newOutlet.minisplit_enforcement_off_seconds = 60;
       newOutlet.minisplit_enforcement_min_watts = 0;
+      newOutlet.ac_auto_off_enabled = false;
+      newOutlet.ac_auto_off_minutes = null;
     }
     if (deviceType === 'smoke_alarm') {
       newOutlet.smoke_brand = 'kidde';
@@ -22007,6 +22297,20 @@ class EnergyPanel extends HTMLElement {
       };
       coldBoostCb.addEventListener('change', syncColdBoostFields);
       syncColdBoostFields();
+    }
+
+    const acAutoOffCb = outletItem.querySelector('.ac-auto-off-enabled');
+    if (acAutoOffCb) {
+      const syncAcAutoOffFields = () => {
+        const wrap = outletItem.querySelector('.ac-auto-off-fields');
+        const input = outletItem.querySelector('.ac-auto-off-minutes');
+        if (wrap) wrap.style.display = acAutoOffCb.checked ? 'block' : 'none';
+        if (acAutoOffCb.checked && input && String(input.value || '').trim() === '') {
+          input.value = '60';
+        }
+      };
+      acAutoOffCb.addEventListener('change', syncAcAutoOffFields);
+      syncAcAutoOffFields();
     }
 
     // Collapse/expand (accordion)
@@ -22310,6 +22614,11 @@ class EnergyPanel extends HTMLElement {
   }
 
   async _saveSettings() {
+    const acAutoOffError = this._acAutoOffValidationError(this.shadowRoot);
+    if (acAutoOffError) {
+      showToast(this.shadowRoot, acAutoOffError, 'error');
+      return;
+    }
     const roomCards = this.shadowRoot.querySelectorAll('.room-settings-card');
     const rooms = [];
 
@@ -22432,6 +22741,7 @@ class EnergyPanel extends HTMLElement {
             device.minisplit_enforcement_min_watts = minWEl
               ? Math.max(0, Math.min(2000, parseInt(minWEl.value, 10) || 0))
               : 0;
+            this._applyAcAutoOffFromItemToDevice(item, device);
           } else if (deviceTypeFromItem === 'fridge') {
             device.type = 'fridge';
             device.plug2_entity = null;
@@ -22650,6 +22960,7 @@ class EnergyPanel extends HTMLElement {
           presence_zone_entities: this._collectPresenceZonesFromCard(card),
           room_icon: this._collectRoomIconFromCard(card),
           outlets: outlets,
+          ...this._collectRoomConedFromCard(card, originalRoom),
           ...boostPayload,
         });
       }
@@ -22926,6 +23237,10 @@ class EnergyPanel extends HTMLElement {
       this._config = config;
       this._syncZoneHealthPollingFromConfig();
       this._settingsDirty = false; // Phase 5 UX: clear dirty flag on save
+      await this._refreshConedStatus();
+      this.shadowRoot.querySelectorAll('.room-settings-card').forEach((card) => {
+        this._syncRoomConedSection(card);
+      });
       showToast(this.shadowRoot, 'Settings saved!', 'success');
 
       try {
@@ -22957,6 +23272,11 @@ class EnergyPanel extends HTMLElement {
     const roomCards = this.shadowRoot.querySelectorAll('.room-settings-card');
     const card = Array.from(roomCards).find(c => parseInt(c.dataset.roomIndex) === roomIndex);
     if (!card) return;
+    const acAutoOffError = this._acAutoOffValidationError(card);
+    if (acAutoOffError) {
+      showToast(this.shadowRoot, acAutoOffError, 'error');
+      return;
+    }
 
     const originalRoom = this._config?.rooms?.[roomIndex];
     const nameInput = card.querySelector('.room-name-input');
@@ -23074,6 +23394,7 @@ class EnergyPanel extends HTMLElement {
           device.minisplit_enforcement_min_watts = minWEl2
             ? Math.max(0, Math.min(2000, parseInt(minWEl2.value, 10) || 0))
             : 0;
+          this._applyAcAutoOffFromItemToDevice(item, device);
         } else if (deviceTypeFromItem === 'fridge') {
           device.type = 'fridge';
           device.plug2_entity = null;
@@ -23253,6 +23574,7 @@ class EnergyPanel extends HTMLElement {
       presence_zone_entities: this._collectPresenceZonesFromCard(card),
       room_icon: this._collectRoomIconFromCard(card),
       outlets: outlets,
+      ...this._collectRoomConedFromCard(card, originalRoom),
       ...boostPayloadSingle,
     };
 
@@ -23289,6 +23611,7 @@ class EnergyPanel extends HTMLElement {
       });
 
       this._config = { ...this._config, ...config };
+      await this._refreshConedStatus();
       showToast(this.shadowRoot, 'Room saved!', 'success');
     } catch (e) {
       console.error('Failed to save room:', e);
